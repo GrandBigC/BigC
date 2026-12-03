@@ -1,4 +1,4 @@
-# Game mode (used by "Play (game mode).bat").
+# Game mode (no launcher uses it since 2026-12-04: it closed programs players still needed; inert unless XEN_GAME_MODE=1).
 # Before the game: closes the programs in your Windows session that the game does not need (Explorer
 # and the taskbar too) and asks services.ps1 (as administrator) to stop Windows services the game
 # does not need. After the game (-Restore): reopens Explorer.
@@ -26,7 +26,7 @@ $PROTECTED = @(
     'atieclxx', 'atiesrxx', 'amdfendrsr', 'amdfendr', 'AMDRSServ', 'AMDRSSrcExt', 'RadeonSoftware', 'amdow', 'cncmd',
     'RtkAudUService64', 'RtkAudioUniversalService', 'NahimicSvc64', 'GameInputSvc', 'GameInputRedistService',
     'SystemSettingsBroker', 'UserOOBEBroker', 'LockApp', 'LogonUI', 'userinit', 'unsecapp', 'spoolsv',
-    'vlc'
+    'vlc', 'claude', 'node', 'Code', 'chrome', 'msedge', 'firefox', 'Discord', 'steam'
 )
 
 $session = (Get-Process -Id $PID).SessionId

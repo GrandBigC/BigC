@@ -62,9 +62,17 @@ are not available.
   thousands of blank textures and most frames over 100 ms in the test spot.
 - **Frame generation.** AMD FidelityFX (FSR) upscaling and frame generation, HUD-less, with
   vsync off and tearing allowed so generated frames are not snapped to 60 Hz steps.
+- **Output resolution.** The launcher's **Display** tab picks the output size: 1280x720,
+  1664x936, 1920x1080, and on Series X also 2560x1440 and 3840x2160 (`VICTORY_OUTPUT`). Series S
+  draws the world at 2/3 of it and FSR upscales it. Series S crashes at start above 1080p, so
+  the launcher leaves those sizes out there. The same tab picks FSR 4 or FSR 3.1.
+- **Frame generation on Series X.** On Series X the title uses its own upscaler, and frame
+  generation had nothing to hook. With Console = Series X, the launcher now switches the title
+  to AMD FSR (`VICTORY_UPSCALER=7`), so frame generation works. Series X then draws at the
+  full output size (no upscale), so it is heavier than Series S.
 - **Launcher profiles.** A simple panel with presets, an advanced panel with every switch,
   saved profiles (`launcher/system/profiles/`), a shader pre-heat button, borderless
-  fullscreen, an optional "game mode" that closes background programs, and a log per session.
+  fullscreen, and a log per session.
 - **Diagnostics.** Per-frame counters, the copy breakdown line (`VICTORY_COPY_STATS`), and a
   progress line for `victory warm`.
 
@@ -130,7 +138,6 @@ Microsoft's Agility SDK runtime (hash-checked) into `target/<profile>/D3D12/`. C
    playing for smoother first sessions.
 
 - `Play.bat` starts the game right away with the tuned settings, without the window.
-- `Play (game mode).bat` does the same but first closes background programs and services.
 - `F3` toggles the fps panel. Xbox controllers, DualSense and DualShock 4 work directly.
 
 `launcher/README.md` describes every file.

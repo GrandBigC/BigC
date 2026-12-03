@@ -32,6 +32,28 @@ verdict uses at least 2 rounds.
 | 18 | place-holes | Title memory windows with unmapped pages ("holes") placed in place, piece by piece, instead of being copied every frame | `PLACE_HOLES` | off | Works (about 223 MB placed), but copies and fps did not change. Off. |
 | 19 | cb-prefetch | **Makes the copy-back crash fix cheap.** With `WC_NO_BACK_MIN_KB=256`, the 128-256 KiB ranges that shaders write in copies in the card's memory were fetched back after each submission landed, with about 2 blocking waits for the card per frame; the submitting thread then waited for that landing (it showed as doubled "GPU" time). Now each declared range of 1 MiB or less is copied to PC memory by the card right behind the submission's own lists, and the landing merges the flagged pieces from there without a wait, in the order the submissions were sent. Ranges it cannot pre-copy are fetched as before. `CB_STATS=1` adds a 5 s copy-back line by range size. | `CB_PREFETCH`, `CB_STATS` | **`CB_PREFETCH=1` on** | Moving, crash fix on (`MIN_KB=256`) in both arms, 2 rounds: GPU 6.9 vs 13 ms, copy-back 5 vs 15 ms, frame time p50 48.5 vs 54 ms, fetch waits 0 vs about 2.3 per frame. That matches the old cost without the crash fix (`MIN_KB=64`: GPU 6.6, copy-back 6, p50 49 ms). 35 minute moving soak: no crash, no device removal. **Kept.** |
 
+## Launcher updates (no engine change)
+
+### 2026-12-04
+
+Same engine exe as 2026-12-03 (patches 00-19), so the shader cache stays warm.
+
+- **Display tab: output resolution** (`VICTORY_OUTPUT`). Only the title's own 5 modes. Tested
+  on the test machine: Series S at 1280x720 (render 853x480), 1664x936 (render 1109x624) and
+  1920x1080 all start and play; Series S at 2560x1440 **crashes at start** (the title's back
+  buffer allocation fails), so the launcher does not write 1440p/4K on Series S. Series X at
+  1920x1080 and 2560x1440 works.
+- **Display tab: upscaler version** (`VICTORY_FSR_VERSION=3` = FSR 3.1 instead of FSR 4).
+- **Frame generation on Series X.** Console = Series X now also writes `VICTORY_UPSCALER=7`
+  (the title's upscaler picker returns AMD FidelityFX), unless the "Series X upscaler" row says
+  otherwise. Tested: FSR 4.1.2 context render 1920x1080 = output 1920x1080 (Series X runs
+  FidelityFX at scale 1.0, no upscale), FSR 3.1.6 frame generation active, about 11-12 real /
+  25-27 shown fps while moving (Series S: about 14-16 real). At 2560x1440: about 10 real fps,
+  GPU 64 ms per frame.
+- **Game mode removed** (`Play (game mode).bat`). It closed programs players still needed
+  (browsers, Discord, Steam, Explorer) and stopped services. `game-mode.ps1` stays but nothing
+  calls it.
+
 ## Notes
 
 - Never use `VICTORY_SCALAR_SPLITS=1`, or `VICTORY_INPLACE=2` together with the late compute wait.

@@ -79,6 +79,17 @@ $Options = @(
     @{ Tab='Performance'; Env='VICTORY_SKIP_INTRO'; Label='Skip the intro videos'; Type='bool'; On='1'; Off='0'; Default='1'
        Tip='Skips the intro videos.' }
 
+    # ---- Display ----
+    @{ Tab='Display'; Env='VICTORY_OUTPUT'; Label='Output resolution'; Type='choice'; Default=''
+       Values=@('|game setting (normal)','1280x720|1280x720 (fastest, blurry)','1664x936|1664x936 (faster)','1920x1080|1920x1080','2560x1440|2560x1440 (Series X only, heavy)','3840x2160|3840x2160 (Series X only, heaviest)')
+       Tip='The size of the picture the game makes (VICTORY_OUTPUT). Only these 5 sizes exist in the game. Series S draws the world at 2/3 of this and FSR upscales it (1080p = 1280x720 drawn). Series S crashes at start above 1080p (its back buffer memory is too small), so the launcher leaves 1440p/4K out on Series S. Series X draws at the full size (1440p tested 2026-12-04: works, about 10 real fps on an RX 6700 XT). Lower = more fps where the graphics card is the limit (standing, indoors); little change while driving (the CPU is the limit there).' }
+    @{ Tab='Display'; Env='VICTORY_FSR_VERSION'; Label='Upscaler version'; Type='choice'; Default=''
+       Values=@('|FSR 4 when the card offers it (normal)','3|FSR 3.1 (lighter, a bit softer)')
+       Tip='Which AMD upscaler sharpens the picture. FSR 4 looks best; FSR 3.1 costs less on RX 6000 cards.' }
+    @{ Tab='Display'; Env='VICTORY_UPSCALER'; Label='Series X upscaler'; Type='choice'; Default=''
+       Values=@('|automatic (Series X: AMD FSR, so frame gen works)','6|game''s own upscaler (Series X: no frame gen)','7|AMD FSR always')
+       Tip='Series X normally uses the game''s own upscaler, and frame gen cannot hook into that. Automatic writes VICTORY_UPSCALER=7 when Console is Series X (tested 2026-12-04: frame gen on, about 12 real / 25 shown fps). On Series X AMD FSR draws at the full output size (no upscale), so it is heavier than Series S. Series S is not changed.' }
+
     # ---- Graphics & Lighting ----
     @{ Tab='Graphics & Lighting'; Env='VICTORY_AMBIENT'; Label='Ambient light (indoors fill)'; Type='slider'; Min=0.5; Max=1.5; Step=0.05; Format='0.##'; Default='0.75'
        Tip='Fake light used while ray tracing is off. It is the only light inside buildings. 0.75 = normal. Rooms too dark? Try 1.0. Too high looks flat.' }
@@ -232,6 +243,9 @@ $Plain = @{
     'VICTORY_PIPELINE_WORKERS' = 'How many CPU cores build missing graphics effects while you play. More = shorter freezes when something new shows up, but less CPU left for the game.'
     'VICTORY_THIN_THREADS' = 'How many CPU cores turn the console graphics into PC graphics. 6 is right for your CPU.'
     'VICTORY_SKIP_INTRO' = 'Skips the logo videos at start.'
+    'VICTORY_OUTPUT' = 'Picture size. Lower = more fps when the graphics card is the limit. 1080p is the sharp normal; 936p is a good fps step down.'
+    'VICTORY_FSR_VERSION' = 'FSR 4 looks best. FSR 3.1 is lighter on RX 6000 cards.'
+    'VICTORY_UPSCALER' = 'Leave on automatic: on Series X it switches to AMD FSR so frame gen works.'
     'VICTORY_AMBIENT' = 'How bright the base light is. Raise it if rooms and interiors look too dark.'
     'VICTORY_AMBIENT_SHADE' = 'Darkens corners and creases. Try OFF if you see black blotches on walls or ground.'
     'VICTORY_AMBIENT_AIR' = 'How bright glowing fog and haze can get. Lower = clearer, less foggy air.'
@@ -288,7 +302,7 @@ $Plain = @{
 }
 
 # The non-env choices that also live in profiles.
-$ConsoleChoices = @('series-s|Series S (normal)', 'series-x|Series X (untested here: more memory, heavier)')
+$ConsoleChoices = @('series-s|Series S (normal)', 'series-x|Series X (heavier; frame gen works with AMD FSR)')
 $JobsChoices    = @('4|4 cores (background use)', '8|8 cores (PC stays usable)', '12|12 cores = all (game closed, fastest)')
 $ModeChoices    = @('quick|Quick (minutes) - only shaders used before', 'full|Full (hours, once; resumes) - every shader')
 
@@ -380,8 +394,12 @@ function Get-OverrideLines {
         if ($o.Type -eq 'preset') { continue }   # not an env: only its members are written
         $v = [string]$script:State[$o.Env]
         if (Test-SameValue $o $v $script:Base[$o.Env]) { continue }
+        # Series S crashes at start above 1080p (back buffer pool too small, tested 2026-12-04): not written there.
+        if ($o.Env -eq 'VICTORY_OUTPUT' -and $script:Console -ne 'series-x' -and $v -in @('2560x1440', '3840x2160')) { continue }
         $lines += ('set "{0}={1}"' -f $o.Env, $v)
     }
+    # Series X: the title's own upscaler gives frame gen nothing to hook, so AMD FSR is picked unless the row says otherwise.
+    if ($script:Console -eq 'series-x' -and [string]$script:State['VICTORY_UPSCALER'] -eq '') { $lines += 'set "VICTORY_UPSCALER=7"' }
     return $lines
 }
 
