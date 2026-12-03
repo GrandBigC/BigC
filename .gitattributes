@@ -1,0 +1,5 @@
+# Windows scripts are stored byte-for-byte (CRLF, BOM kept): cmd.exe needs CRLF .bat files,
+# also in GitHub's "Download ZIP". engine-source/ has its own .gitattributes.
+*.bat -text
+*.cmd -text
+*.ps1 -text

@@ -1,0 +1,67 @@
+# Keyboard and mouse bindings for the stand-in pad (VICTORY_KEYMAP=<this file>).
+# One binding a line: KEY=TARGET. "#" or ";" starts a comment. Case does not matter.
+# A key named here loses its built-in bindings and gets the ones listed (a key may
+# be listed more than once); KEY=NONE unbinds it. Keys not named keep the built-in
+# binding. Lines that are not understood are logged once and skipped.
+#
+# KEYS: A-Z, 0-9, F1-F12, NUMPAD0-NUMPAD9, SPACE, ENTER, ESC, TAB, BACKSPACE,
+#   LSHIFT, RSHIFT, LCTRL, RCTRL, LALT, RALT, CAPSLOCK, UP, DOWN, LEFT, RIGHT,
+#   INSERT, DELETE, HOME, END, PAGEUP, PAGEDOWN, GRAVE (~), MINUS, EQUALS,
+#   LBRACKET, RBRACKET, BACKSLASH, SEMICOLON, APOSTROPHE, COMMA, PERIOD, SLASH,
+#   MOUSE1 (left), MOUSE2 (right), MOUSE3 (middle), MOUSE4 (back), MOUSE5 (forward),
+#   VK_xx (any Windows virtual key in hex, e.g. VK_5B = left Windows key).
+# TARGETS: MENU (start/pause), VIEW (back/select), A, B, X, Y, UP, DOWN, LEFT, RIGHT
+#   (D-pad), LB, RB, L3, R3, LT, RT, LSTICK_UP, LSTICK_DOWN, LSTICK_LEFT, LSTICK_RIGHT,
+#   RSTICK_UP, RSTICK_DOWN, RSTICK_LEFT, RSTICK_RIGHT, NONE.
+#
+# Fixed, whatever is bound: Esc and P also free the mouse; F2 and ~ toggle mouse look;
+# a click in the window locks it; F3 shows the fps panel; F11 / Alt+Enter borderless.
+# The key bound to Y also flips the vehicle keys (W/S become gas/brake in a car).
+# The mouse wheel opens the weapon wheel (LB) and is not a key.
+#
+# Below: exactly the built-in VICTORY_KBM_PC=1 bindings. Edit what you want.
+
+# Movement (left stick) and look (right stick, besides the mouse)
+W=LSTICK_UP
+S=LSTICK_DOWN
+A=LSTICK_LEFT
+D=LSTICK_RIGHT
+I=RSTICK_UP
+K=RSTICK_DOWN
+J=RSTICK_LEFT
+L=RSTICK_RIGHT
+
+# Mouse buttons
+MOUSE1=RT        ; shoot / attack / gas (in a car: fire while aiming)
+MOUSE2=LT        ; aim / brake-reverse (in a car: aim = VICTORY_CAR_AIM, default RB)
+MOUSE3=R3        ; look behind / special
+
+# Buttons
+ESC=MENU         ; pause (also frees the mouse)
+P=MENU           ; pause / map
+V=VIEW           ; change camera
+LSHIFT=A         ; sprint
+RSHIFT=A         ; sprint
+ENTER=A          ; confirm (menus)
+SPACE=X          ; jump / climb / vault
+X=X
+R=B              ; reload / melee
+BACKSPACE=B      ; back / cancel (menus)
+F=Y              ; enter / exit vehicle (also flips the vehicle keys)
+TAB=LB           ; weapon wheel
+Q=RB             ; take cover / handbrake
+LCTRL=L3         ; crouch / stealth / horn
+RCTRL=L3         ; crouch / stealth / horn
+C=R3             ; look behind / special
+CAPSLOCK=R3      ; special
+H=R3
+
+# D-pad
+E=RIGHT          ; interact / talk
+RIGHT=RIGHT
+UP=UP            ; phone
+M=UP             ; phone / menu
+DOWN=DOWN        ; character wheel / minimap
+Z=DOWN           ; expand minimap / character wheel
+LEFT=LEFT
+G=LEFT           ; throw / context left

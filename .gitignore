@@ -1,0 +1,21 @@
+# Build output
+target/
+
+# Made by the launcher on first run / every session (never commit)
+cache/
+data/
+logs/
+config.bat
+bigc-env.bat
+bench-env.bat
+ui-mode.txt
+frametimes*.csv
+
+# Binaries go to a GitHub Release, not into the repository
+*.exe
+*.pdb
+/launcher/system/fidelityfx/*.dll
+/launcher/system/D3D12/
+
+# Decision notes for the owner, not for the public repository
+/REVIEW-ME.txt
