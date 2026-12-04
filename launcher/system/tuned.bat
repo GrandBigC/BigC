@@ -63,3 +63,5 @@ set "VICTORY_WC_NO_BACK_MIN_KB=256"
 rem 2026-12-02 23:55 patch 19: the card pre-copies the copy-back ranges, so the copy-back crash fix (MIN_KB=256) costs ~nothing.
 rem Bench: GPU 6.9 vs 12-14 ms, copy-back 5 vs 14-16 ms, frame p50 48.5 vs 54 ms; 35 min soak clean. Remove this line to go back to the slow way.
 set "VICTORY_CB_PREFETCH=1"
+rem raw-twin-move (ReVIctory PR 36): raw twins that do not begin on 16 bytes are moved by the descriptor layout of the driver, found and tried at start, instead of left null (trees and props blinking). Remove this line to go back.
+set "VICTORY_RAW_MOVE_PROBE=1"
