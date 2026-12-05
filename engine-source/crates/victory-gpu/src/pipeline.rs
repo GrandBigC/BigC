@@ -69,8 +69,36 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// Patch 29: whether the container names itself a pixel program of the
+    /// title's decoration bake ([`bakes`]).
+    pub(crate) bakes: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+}
+
+/// Patch 29: whether a container is a pixel program of the title's
+/// decoration bake, by its name inside (`PS_DecorationBlend_*`,
+/// `PS_BakeDecorations_*`: 51 of them in the title). `crate::draw`'s list of
+/// four hashes missed four of the eight bake programs one session bound
+/// (2026-12-05: `PS_BakeDecorations_0010`, `PS_DecorationBlend_0011`, `_1011`,
+/// `_0000`), and upstream (1586707f) found the cutscene's faces baked black
+/// for the same reason. Ported from upstream 1586707f (Slaktarn pipeline.rs).
+/// Found once per container, at its creation; used only with
+/// `VICTORY_BAKE_BY_NAME=1`.
+fn bakes(bytes: &[u8]) -> bool {
+    [&b"PS_DecorationBlend_"[..], b"PS_BakeDecorations_"]
+        .iter()
+        .any(|name| bytes.windows(name.len()).any(|w| w == *name))
+}
+
+#[cfg(test)]
+#[test]
+fn bake_programs_are_known_by_name() {
+    assert!(bakes(b"..\0PS_DecorationBlend_0011_ff00f5de_Wrapped\0.."));
+    assert!(bakes(b"PS_BakeDecorations_0100_583f45fe_Wrapped"));
+    assert!(!bakes(b"PS_PedSkin_0001"));
+    assert!(!bakes(b"PS_DecorationBlend"));
+    assert!(!bakes(b""));
 }
 
 impl std::fmt::Debug for Shader {
@@ -124,6 +152,7 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+                bakes: stage == "pixel" && bakes(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -217,6 +246,7 @@ impl Shader {
             container: source.container.clone(),
             ambient: source.ambient,
             probe: source.probe,
+            bakes: source.bakes,
             translated: cell,
         })
     }

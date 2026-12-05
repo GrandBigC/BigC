@@ -1526,6 +1526,8 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        // Agility (logging only): which D3D12 runtime answered.
+        log_d3d12_runtime(&device);
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -1646,6 +1648,65 @@ impl Host {
 
 /// DXGI may return hardware for `EnumWarpAdapter` (notably under Proton).
 /// Reject it before creating a device in diagnostics' software-only mode.
+/// Agility (logging only, always on): which Direct3D 12 runtime the device
+/// came from, and whether it can take the title's pipelines. The release
+/// executable exports `D3D12SDKVersion` / `D3D12SDKPath` (`apps/victory/
+/// src/agility.rs`, `build.rs`) only when `D3D12\D3D12Core.dll` was staged
+/// beside it at build time; `bench/release-v3.exe` of 12-03 had no such
+/// exports, so on Windows 10 the in-box runtime answered (shader model 6.5
+/// at most) and every root signature with the heap-indexing flags (0xc00)
+/// was refused: the "won't launch on Windows 10" report. This line tells a
+/// tester's log which it was. Ported from jaxe amd host.rs
+/// `log_d3d12_runtime`.
+fn log_d3d12_runtime(device: &ID3D12Device) {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW, GetProcAddress};
+    let name: Vec<u16> = "D3D12Core.dll\0".encode_utf16().collect();
+    // SAFETY: a NUL-terminated name; the handle is only read.
+    let module = unsafe { GetModuleHandleW(name.as_ptr()) };
+    let mut path = [0u16; 520];
+    // SAFETY: a buffer of `path.len()` u16s.
+    let len = if module.is_null() { 0 } else { unsafe { GetModuleFileNameW(module, path.as_mut_ptr(), path.len() as u32) } };
+    let core = String::from_utf16_lossy(&path[..len as usize]);
+    let lower = core.to_ascii_lowercase();
+    let agility = lower.contains("\\d3d12\\d3d12core.dll") && !lower.contains("\\system32\\");
+    let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: a correctly sized feature struct.
+    let tier = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut opts).cast(), size_of_val(&opts) as u32)
+    }
+    .map(|()| opts.ResourceBindingTier.0)
+    .unwrap_or(0);
+    let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+    // SAFETY: as above.
+    let sm66 = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32)
+    }
+    .is_ok()
+        && sm.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
+    // The executable's own `D3D12SDKVersion` export (0 = not exported).
+    // SAFETY: the process's main module; the export, if present, is a u32.
+    let exported = unsafe {
+        let exe = GetModuleHandleW(std::ptr::null());
+        match GetProcAddress(exe, c"D3D12SDKVersion".as_ptr().cast()) {
+            Some(p) => *(p as *const u32),
+            None => 0,
+        }
+    };
+    if agility {
+        tracing::info!(core = %core, exported, binding_tier = tier, sm66, "D3D12: the Agility runtime beside the executable answered");
+    } else if sm66 {
+        tracing::info!(core = %core, exported, binding_tier = tier, sm66, "D3D12: the system's own runtime answered, and it takes shader model 6.6");
+    } else {
+        tracing::warn!(
+            core = %core,
+            exported,
+            binding_tier = tier,
+            sm66,
+            "D3D12: the system's own runtime answered and stops below shader model 6.6: the title's root signatures (flags 0xc00) will be refused and nothing draws. Keep the D3D12 folder from the release beside the executable (an executable built with it exported asks for it), and use Windows 10 1909 or newer"
+        );
+    }
+}
+
 pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
     // SAFETY: plain DXGI adapter queries.
     unsafe {
@@ -5139,6 +5200,16 @@ fn late_threads() {
     });
 }
 
+/// Patch 32a: whether a wait for landings gives up when the line is empty
+/// and nothing is being landed or settled ([`relay_wait`];
+/// `VICTORY_RELAY_IDLE_GIVEUP=1`; off by default: waits on, as before; also
+/// a `VICTORY_AB` name). Read once per wait.
+fn relay_idle_giveup() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    crate::ab::pick("VICTORY_RELAY_IDLE_GIVEUP")
+        .unwrap_or_else(|| *ON.get_or_init(|| std::env::var("VICTORY_RELAY_IDLE_GIVEUP").is_ok_and(|v| v.trim() == "1")))
+}
+
 /// With [`relay`]: waits until `done` says so of the line, looked at each
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
@@ -5161,7 +5232,23 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         WHY_FENCE => "waiting for landings: a blocking fence wait",
         _ => "waiting for landings: another reason",
     });
+    let give_up = relay_idle_giveup();
     while !done(&line) {
+        // Patch 32a (`VICTORY_RELAY_IDLE_GIVEUP=1`): nothing left to land,
+        // nothing being landed, no settle under way: no landing would wake
+        // this again (a range still pending that no flight in the line
+        // holds), and with the title's watchdog off that is a freeze for
+        // good. The caller falls back to its own settle. Ported from
+        // Miranda 66c27fe (upstream PR #1591), with `in_hand` and `landing`
+        // (what the relay holds while it lands) required empty too.
+        if give_up && line.line.is_empty() && !line.settling && line.in_hand.is_empty() && line.landing.is_empty() {
+            crate::counters::fix(crate::counters::X_RELAY_GIVEUP, 1);
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, Ordering::Relaxed) {
+                tracing::warn!(why, "a wait for landings found nothing left to land and its wait not met; given up (VICTORY_RELAY_IDLE_GIVEUP=1; counted as relay_giveup)");
+            }
+            break;
+        }
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
     }
     drop(line);
@@ -12394,6 +12481,8 @@ impl Host {
     #[track_caller]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let at = std::panic::Location::caller();
+        // Patch 30 (logging only): the time this took, by call site.
+        let _spent = crate::tally::Timed::new(at);
         let _p2_al = crate::phase2_prof::span(crate::phase2_prof::t::D3D_ALLOC_COMMIT);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[0].fetch_add(1, Ordering::Relaxed);
@@ -13073,6 +13162,12 @@ impl Meter {
                     let made = made.saturating_sub(LAST_LISTS[0].swap(made, Ordering::Relaxed));
                     let dropped = dropped.saturating_sub(LAST_LISTS[1].swap(dropped, Ordering::Relaxed));
                     crate::counters::line(frames_five, retired, [made, dropped, alive], spare_buffers());
+                    // Patch 30 (logging only): where the time making D3D
+                    // buffers went, by call site (`crate::tally::Timed`).
+                    let spent = crate::tally::top_spent(8);
+                    if !spent.is_empty() {
+                        tracing::info!("ms making D3D buffers since the last line, by call site: {spent}");
+                    }
                     // Patch 11 (`VICTORY_FENCE_WAIT=1`): the title's counter
                     // waits, if any were made here.
                     crate::fencewait::line(frames_five);
@@ -13753,6 +13848,8 @@ impl Host {
     #[track_caller]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         let at = std::panic::Location::caller();
+        // Patch 30 (logging only): the time this took, by call site.
+        let _spent = crate::tally::Timed::new(at);
         let _p2_al = crate::phase2_prof::span(crate::phase2_prof::t::D3D_ALLOC_COMMIT);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[2].fetch_add(1, Ordering::Relaxed);
@@ -13849,6 +13946,8 @@ impl Host {
     #[track_caller]
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
         let at = std::panic::Location::caller();
+        // Patch 30 (logging only): the time this took, by call site.
+        let _spent = crate::tally::Timed::new(at);
         if !self.mapped_card_memory() {
             return None;
         }
@@ -13920,6 +14019,8 @@ impl Host {
     #[track_caller]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let at = std::panic::Location::caller();
+        // Patch 30 (logging only): the time this took, by call site.
+        let _spent = crate::tally::Timed::new(at);
         let _p2_al = crate::phase2_prof::span(crate::phase2_prof::t::D3D_ALLOC_COMMIT);
         crate::phase2_prof::inc_by(crate::phase2_prof::c::D3D_ALLOC_BYTES, size);
         MADE[4].fetch_add(1, Ordering::Relaxed);

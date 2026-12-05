@@ -1,4 +1,35 @@
-# Big C patches 00-19
+# Big C changelog
+
+## v2026.12.05 (final update)
+
+New engine exe (patches 00-19 plus 25 and 27-34 below; the Darner patches 20-24 were tested
+worse and are not in it). Every new switch is **off by default in the engine**; the "Launcher"
+column gives the value the 2026-12-05 launcher profile sets, which is also the value the
+test player used. The AMD shader cache is per exe name, so the first start after the update
+re-warms it.
+
+**Verdict so far (tested by eye on 12-05 by the test player, all switches on):** tattoos and
+shirt prints are back, the tree and prop flicker is fixed, fps is lower by about 10-20 % (not
+benched yet; accepted for the fixes). Any single switch can be turned off in `launcher/system/tuned.bat` if
+it costs too much on your PC.
+
+| # | Name | What it fixes, in plain words | Switch (`VICTORY_*`) | Engine | Launcher | Measured / verdict |
+|---|---|---|---|---|---|---|
+| 25 | raw-move-probe | Trees, props and fences blinking or missing. Many buffer views the title makes for its instance lists start 4, 8 or 12 bytes past a 16-byte line; the engine used to hand shaders an empty view for those (zeros). Now, at start, the engine makes three test views of its own buffer, works out from their bytes where the driver keeps a view's address and length, proves it with a read-back trial, and only then moves such views by that layout. Unproven layout = old behaviour. From PR #3 (ReVIctory PR 36). | `RAW_MOVE_PROBE=1` (never set `2`) | off | `=1` | Trees fixed (by eye). Log says "raw buffer view descriptors of this host ... understood and tried". If the log says "not understood or not proven", the fix is inert on that driver. |
+| 27 | panel-vice | A second look for the fps box: thin pastel glass, see-through, sized to the screen. | `PANEL_STYLE=vice`, `PANEL_GLASS=1`, `PANEL_SENSORS=0..2`, `PANEL_SCALE=40..150` (65), `PANEL_ALPHA=0..100` (40), `PANEL_FONT` | `bigc` look | `vice`, glass on, sensors 2, scale 55 | Looks only, no fps change. |
+| 28 | placed-by-view | Props, plants and trees there or not depending on the camera angle (RX 6000). The batch culling shaders write what passed culling into a buffer view whose resource says "width 0"; the engine nulled it and the records were lost while the counts stayed. Now the view gets the width of its own range. From ReVIctory `cac3d3c`. | `PLACED_BY_VIEW=1` | off | `=1` | Flicker by angle gone (by eye). Counters `pbv_with` / `pbv_saved` in the 5 s line show it firing. |
+| 29 | decals step 1 | Finds the cause of missing tattoos and prints: a log line when the GPU copies into a texture that another view at the same address describes differently (3 lines in full, then a count every 5 s), and the "bake" shaders known by their program names, not only by 4 hashes, so they get the pre-bake texture pass. | `BAKE_BY_NAME=1` (the log line and the counters are always on) | off | `=1` | Counters `alias_pairs`, `bake_known`, `bake_named`, `bake_refused`, `bake_neutral`. |
+| 30 | window-spare | Hitches from making thousands of small shared "window" buffers per minute (375k in 100 min on the test machine). A plain window's buffer is kept by size when its window goes, up to N MiB, and reused. From eikkapine/jaxe. | `WINDOW_SPARE_MB=<MiB>` (0 = off) | off | `=256` | Counters `win_kept` / `win_spared`; the "buffers made" count in the 5 s line should drop. Not benched yet. |
+| 31 | cull-floor | A crash guard. The 4 batch-culling compute programs do stray atomic adds into the first bytes of the title's heap, where the title keeps its list pointers (crash at title+0x4e9b4xx). With the floor, the translated programs skip stores below N MiB of that heap. These 4 programs are translated anew at each start with the switch on (a few seconds). From ReVIctory PR 24 (staticman256). | `CULL_FLOOR_MB=<MiB>` (0 = off) | off | `=16` | 4 INFO lines at translation with `stores=N`. Crash count to be watched over sessions. If props vanish for good, lower the floor (8, 4). |
+| 32a | relay-idle-giveup | A freeze: a wait for GPU work to land when nothing is left to land (with the hang watchdog off this never ends). The wait gives up and the caller settles on its own. From OBERON-gg `66c27fe`. | `RELAY_IDLE_GIVEUP=1` | off | `=1` | Counter `relay_giveup` (expect about 0). |
+| 32b | library-page-safe | A crash at start when the pipeline library file is an exact multiple of 4 KiB (the AMD driver reads past its end when it is memory-mapped). Such a file is read into memory with a page of room after it. From tshadofr/Leila. | `LIBRARY_PAGE_SAFE=1` | off | `=1` | Unit test. INFO line when it fires. |
+| 32c | partial-written | Blurry, black or noisy texture blocks for up to 2 s while streaming. A partly mapped texture is read again the next frame after a write was seen, not up to 30 frames later. From OBERON-gg `68fcc06` and mandy. | `PARTIAL_WRITTEN=1` | off | `=1` | Counters `partial_soon` / `partial_would`. Textures time may rise a little. |
+| 33 | counters | Counting only: how often the CPU occlusion image gets the gray stand-in (`occl_standin`) and how many UAV tables are bound in place instead of copied (`uav_tables`, `uav_unsnapped`). Non-zero means two more ReVIctory fixes are worth porting. | none | always | always | Logging only. |
+| 34 | placed-copied | Tattoos, shirt prints and jersey lettering never showing. The title bakes them into a block-compressed texture on the GPU, then draws the character through a second view at the same address with another format or level count; that view's host copy was filled from console memory the copy never wrote. Now every GPU copy into a title texture also goes into the views placed over it, level by level, when they are laid out alike. From lobomfz/VIctory-xmem `914276d` (level mapping from `523485ba`). | `PLACED_COPIED=1` | off | `=1` | Tattoos and prints back (by eye). Counters `twin_copies` / `twin_left_out` / `twin_would`. If the log says "list did not close" or you see specks on faces, turn it off and report the log. |
+| - | Windows 10 start | The 2026-12-03 exe did not start on Windows 10: it named no DirectX 12 Agility runtime, so Windows 10's own D3D12 (below shader model 6.6) answered and refused. The release exe now exports `D3D12SDKVersion` / `D3D12SDKPath` and uses `system\D3D12\D3D12Core.dll` (Agility 1.620.2) from the zip. **Never delete `system\D3D12`:** with the exports, D3D12 refuses to make a device when that folder is missing. A log line says which runtime answered. | none | always | always | Exports checked in the shipped exe. Log: "D3D12: the Agility runtime beside the executable answered". |
+| - | Game mode removed | `game-mode.ps1` and `services.ps1` are gone from the launcher (the 2026-12-04 update had already stopped calling them). | none | - | - | - |
+
+## Patches 00-19 (v2026.12.03)
 
 The patches sit on top of eikkapine/victory-amd `5d91fde`. Each patch includes the ones before it.
 Every new switch is an environment variable and is **off by default in the engine**; the
@@ -33,6 +64,16 @@ verdict uses at least 2 rounds.
 | 19 | cb-prefetch | **Makes the copy-back crash fix cheap.** With `WC_NO_BACK_MIN_KB=256`, the 128-256 KiB ranges that shaders write in copies in the card's memory were fetched back after each submission landed, with about 2 blocking waits for the card per frame; the submitting thread then waited for that landing (it showed as doubled "GPU" time). Now each declared range of 1 MiB or less is copied to PC memory by the card right behind the submission's own lists, and the landing merges the flagged pieces from there without a wait, in the order the submissions were sent. Ranges it cannot pre-copy are fetched as before. `CB_STATS=1` adds a 5 s copy-back line by range size. | `CB_PREFETCH`, `CB_STATS` | **`CB_PREFETCH=1` on** | Moving, crash fix on (`MIN_KB=256`) in both arms, 2 rounds: GPU 6.9 vs 13 ms, copy-back 5 vs 15 ms, frame time p50 48.5 vs 54 ms, fetch waits 0 vs about 2.3 per frame. That matches the old cost without the crash fix (`MIN_KB=64`: GPU 6.6, copy-back 6, p50 49 ms). 35 minute moving soak: no crash, no device removal. **Kept.** |
 
 ## Launcher updates (no engine change)
+
+### 2026-12-04 hotfix (v2026.12.04b)
+
+- **Series X crashed at start** with the 2026-12-04 launcher when no output size was picked.
+  The Series X output is 4K by default, and AMD FSR on Series X draws at the full output size:
+  native 4K crashed 3 s in (title+0x2219650). Automatic now means 1080p output when no size is
+  picked, and the title's own upscaler at 4K (no frame gen there).
+- The automatic Series X lines are written as `if "%XEN_BIGC%"=="1" set ...`, so the launcher
+  does not read them back as the player's own choice. `VICTORY_UPSCALER` is not read back from
+  the last launch at all (the 2026-12-04 launcher saved its automatic value as a plain line).
 
 ### 2026-12-04
 

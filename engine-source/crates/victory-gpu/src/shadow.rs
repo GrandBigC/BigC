@@ -3185,8 +3185,101 @@ pub(crate) fn live_stats() -> (u64, u64, u64) {
     )
 }
 
+/// Patch 30: shared-memory buffers of windows that went, by length, for the
+/// next window of that length (`VICTORY_WINDOW_SPARE_MB=<MiB>`; off by
+/// default: 0 kept, every window made anew as before; also a `VICTORY_AB`
+/// name, on = 256 MiB unless the variable names another). Ported from jaxe
+/// amd shadow.rs (`JAXE_WINDOW_SPARE_MB`, 256 there, 1024 in its launcher).
+///
+/// Why: a window of title memory outside buffers is a `shared_buffer` of
+/// `CreateCommittedResource` + residency + mapping, ~2 ms each; Big C's
+/// 12-04 07:53 log (100 min moving) made 375,458 of them in 785 s, and of
+/// the 632 s its 5,047 slow frames took, 345 s were "buffers made". The
+/// camera turning lets a window go and makes the same one again a second
+/// later. A new window copies all its pages from title memory before use
+/// (`copied` all zero in `Shadow::new`), so a kept buffer's old bytes never
+/// show. Only a plain window is kept: not one placed in title memory
+/// (`place`), not one with a side on the card (`card`: the shared buffer
+/// is then the card copy's CPU side), not a mapped card window, and only
+/// when nothing but the dropped `Shadow` holds the buffer (its COM count
+/// is one: no slot keeps it, no list) and memory pressure is not an
+/// emergency. The pool holds at most the MiB set; past that a window is
+/// let go as before. Counted in the `fixes/5s` line (`win_kept`,
+/// `win_spared`); `buffers/window shared=` keeps counting those made anew,
+/// so the A/B shows the drop.
+struct SpareWindow(ID3D12Resource, usize, u64);
+// SAFETY: D3D12 resources are free-threaded; the mapping pointer is plain
+// data; only the pool touches them, and only once nothing else holds the
+// buffer.
+unsafe impl Send for SpareWindow {}
+static SPARE_WINDOWS: Mutex<(Vec<SpareWindow>, u64)> = Mutex::new((Vec::new(), 0));
+
+/// The most bytes [`SPARE_WINDOWS`] holds: 0 = off.
+fn window_spare_most() -> u64 {
+    static SET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_SPARE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).min(8192) << 20
+    });
+    match crate::ab::pick("VICTORY_WINDOW_SPARE_MB") {
+        Some(false) => 0,
+        Some(true) if set == 0 => 256 << 20,
+        _ => set,
+    }
+}
+
+/// A kept window buffer of exactly `len` bytes, with its mapping; `None`
+/// with the pool off or empty of that length. Off (an A/B phase too), what
+/// the pool holds is let go here.
+fn spare_window(len: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let most = window_spare_most();
+    let mut spare = SPARE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    if most == 0 {
+        if !spare.0.is_empty() {
+            spare.0.clear();
+            spare.1 = 0;
+        }
+        return None;
+    }
+    let i = spare.0.iter().position(|w| w.2 == len)?;
+    let w = spare.0.swap_remove(i);
+    spare.1 -= len;
+    drop(spare);
+    crate::counters::fix(crate::counters::X_WINDOW_SPARED, 1);
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        tracing::info!(len, most_mb = most >> 20, "the first window made from a kept shared buffer instead of a new one (VICTORY_WINDOW_SPARE_MB)");
+    });
+    Some((w.0, w.1 as *mut u8))
+}
+
+/// [`Shadow::drop`]'s side: keeps a plain window's buffer for the next
+/// window of its length, within the pool's bytes.
+fn keep_spare_window(shadow: &Shadow) {
+    let most = window_spare_most();
+    if most == 0
+        || !shadow.window
+        || shadow.place.is_some()
+        || shadow.card.is_some()
+        || shadow.mapped
+        || shadow.piece
+        || shadow.data.is_null()
+        || crate::host::emergency_pressure()
+        || crate::host::references(&shadow.buffer) != 1
+    {
+        return;
+    }
+    let mut spare = SPARE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.1 + shadow.len <= most {
+        spare.1 += shadow.len;
+        spare.0.push(SpareWindow(shadow.buffer.clone(), shadow.data as usize, shadow.len));
+        crate::counters::fix(crate::counters::X_WINDOW_KEPT, 1);
+    }
+}
+
 impl Drop for Shadow {
     fn drop(&mut self) {
+        // Patch 30: a plain window's buffer may be kept for the next.
+        keep_spare_window(self);
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -6799,7 +6892,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         register_carded(&shadow);
         return finish(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    // Patch 30: a kept window buffer of this length first
+    // (`VICTORY_WINDOW_SPARE_MB`); else made anew, as before.
+    let (buffer, data) = match spare_window(len) {
+        Some(kept) => kept,
+        None => host()?.shared_buffer(len)?,
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.

@@ -420,6 +420,90 @@ impl Drop for Timed {
     }
 }
 
+/// Patches 28-34 (the final-release fixes, each behind its own switch,
+/// default off): what each one saw and did since the last line, as plain
+/// totals (not per frame: most are rare). Counted whether the switch is on
+/// or off, so that an A/B shows both what the condition occurred and what
+/// the fix did about it. Every index is named below; `fixes_text` prints
+/// only the counters that are not zero, so the line stays short.
+pub(crate) static FIXES: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
+/// Patch 28 `VICTORY_PLACED_BY_VIEW`: placed buffer views whose resource
+/// description has no width, whose view has elements (made by the view's
+/// range with the switch on) and has none (null either way); and those the
+/// switch made views of instead of null ("saved").
+pub(crate) const X_PBV_WITH: usize = 0;
+pub(crate) const X_PBV_WITHOUT: usize = 1;
+pub(crate) const X_PBV_SAVED: usize = 2;
+/// Patch 29 decals step 1: bake draws recognised by the four hashes known
+/// before; bake draws recognised only by the program's name or the four
+/// hashes found 2026-12-05 (`VICTORY_BAKE_BY_NAME=1` gives these the pre-bake
+/// texture pass too); during a bake's pass, texture uploads refused for want
+/// of card room and slots given the neutral stand-in (a source baked as
+/// nothing); and placed views found at a host-written texture's address
+/// with another description (the alias detector, `texture::host_written`).
+pub(crate) const X_BAKE_KNOWN: usize = 3;
+pub(crate) const X_BAKE_NAMED: usize = 4;
+pub(crate) const X_BAKE_REFUSED: usize = 5;
+pub(crate) const X_BAKE_NEUTRAL: usize = 6;
+pub(crate) const X_ALIAS_PAIRS: usize = 7;
+/// Patch 30 `VICTORY_WINDOW_SPARE_MB`: windows' shared buffers kept at their
+/// drop for the next window of that length, and windows made from a kept
+/// one instead of a new `CreateCommittedResource` (the `buffers/window
+/// shared=` count beside it keeps counting the ones made anew).
+pub(crate) const X_WINDOW_KEPT: usize = 8;
+pub(crate) const X_WINDOW_SPARED: usize = 9;
+/// Patch 32: waits for landings given up with nothing left to land
+/// (`VICTORY_RELAY_IDLE_GIVEUP`); partly mapped textures read again the
+/// next frame because the guards saw a write (`VICTORY_PARTIAL_WRITTEN`),
+/// and those that would have been (the switch off).
+pub(crate) const X_RELAY_GIVEUP: usize = 10;
+pub(crate) const X_PARTIAL_SOON: usize = 11;
+pub(crate) const X_PARTIAL_WOULD: usize = 12;
+/// Patch 33 (counting only, the gates of two ReVIctory cac3d3c fixes not
+/// ported yet): views of the title's CPU occlusion image (128x72 R32_FLOAT)
+/// given the gray stand-in because its texture was not there
+/// (`VICTORY_OCCLUSION_FAR` would give a far depth: gray reads as an
+/// occluder nearer than anything, the whole scene culled for a frame);
+/// descriptor tables with unordered access views, not indexed, under 256
+/// slots, and those of them bound in place and not copied when recorded
+/// (`VICTORY_SNAPSHOT_UAV_TABLES` would copy them: a culling pass writing
+/// into the next frame's buffer).
+pub(crate) const X_OCCLUSION_STANDIN: usize = 13;
+pub(crate) const X_UAV_TABLES: usize = 14;
+pub(crate) const X_UAV_TABLES_UNSNAPPED: usize = 15;
+/// Patch 34 `VICTORY_PLACED_COPIED`: copies into a title texture made into
+/// the textures of views placed over it too (`twin_copies`), copies left
+/// out because the view's host copy does not hold the level or is laid out
+/// otherwise, and twins found with the switch off (what it would copy).
+pub(crate) const X_TWIN_COPIES: usize = 16;
+pub(crate) const X_TWIN_LEFT_OUT: usize = 17;
+pub(crate) const X_TWIN_WOULD: usize = 18;
+const FIX_NAMES: [&str; 20] = [
+    "pbv_with", "pbv_without", "pbv_saved", "bake_known", "bake_named", "bake_refused", "bake_neutral", "alias_pairs", "win_kept", "win_spared",
+    "relay_giveup", "partial_soon", "partial_would", "occl_standin", "uav_tables", "uav_unsnapped", "twin_copies", "twin_left_out", "twin_would", "",
+];
+
+/// Adds `n` to [`FIXES`]'s `which`.
+#[inline]
+pub(crate) fn fix(which: usize, n: u64) {
+    FIXES[which].fetch_add(n, Relaxed);
+}
+
+/// The fixes part of the line (see [`FIXES`]): only what was counted.
+fn fixes_text() -> String {
+    let mut text = String::new();
+    for (i, name) in FIX_NAMES.iter().enumerate() {
+        let n = FIXES[i].swap(0, Relaxed);
+        if n != 0 && !name.is_empty() {
+            if text.is_empty() {
+                text.push_str("; fixes/5s");
+            }
+            text.push_str(&format!(" {name}={n}"));
+        }
+    }
+    text
+}
+
 /// The refresh part of the line (see [`REFRESH`]), per frame.
 fn refresh_text(frames: f64) -> String {
     let r: Vec<f64> = (0..REFRESH.len()).map(|i| REFRESH[i].swap(0, Relaxed) as f64 / frames).collect();
@@ -469,8 +553,9 @@ pub(crate) fn line(frames: f64, retired: u64, lists: [u64; 3], spare: [usize; 3]
     let [pipeline_us, over100, over250] = [0, 1, 2].map(|i| WINDOW[i].swap(0, Relaxed));
     let textures = textures_text();
     let refresh = refresh_text(frames);
+    let fixes = fixes_text();
     tracing::info!(
-        "counters: frames={frames:.0}; tables/frame calls={:.0} groups={:.0} hit_done={:.0} hit_recheck={:.0} miss={:.0} miss_cbv={:.0} miss_slots={:.0} alloc_fail={:.1} ring_cbv={:.0} ring_nocbv={:.0} ring_collide={:.1} ring_clears={:.2} direct_cbv={:.0} direct_no=place/slot/stale={:.0}/{:.0}/{:.0}; binds/frame={:.0} same={:.0} same_roots={:.0}; buffers/window{buffers} retired={retired}; lists made={} dropped={} alive={}; pool budget hit/miss={}/{} card={}/{} batch={}/{} spare={}/{}/{}; drops/frame all={all:.1}{drops}; slow over100={over100} over250={over250} pipeline_wait_ms/frame={:.2}; split/frame prep_ms={:.1} send_ms={:.1} published={:.1} sent={:.1} send_wait_land_ms={:.2} wait_sent_ms={:.2} slots_off={:.1} slots_ms={:.2} ask_first={:.1} again={:.1} more={:.1} fell_back={}{textures}{refresh}",
+        "counters: frames={frames:.0}; tables/frame calls={:.0} groups={:.0} hit_done={:.0} hit_recheck={:.0} miss={:.0} miss_cbv={:.0} miss_slots={:.0} alloc_fail={:.1} ring_cbv={:.0} ring_nocbv={:.0} ring_collide={:.1} ring_clears={:.2} direct_cbv={:.0} direct_no=place/slot/stale={:.0}/{:.0}/{:.0}; binds/frame={:.0} same={:.0} same_roots={:.0}; buffers/window{buffers} retired={retired}; lists made={} dropped={} alive={}; pool budget hit/miss={}/{} card={}/{} batch={}/{} spare={}/{}/{}; drops/frame all={all:.1}{drops}; slow over100={over100} over250={over250} pipeline_wait_ms/frame={:.2}; split/frame prep_ms={:.1} send_ms={:.1} published={:.1} sent={:.1} send_wait_land_ms={:.2} wait_sent_ms={:.2} slots_off={:.1} slots_ms={:.2} ask_first={:.1} again={:.1} more={:.1} fell_back={}{textures}{refresh}{fixes}",
         t[T_CALLS],
         t[T_GROUPS],
         t[T_HIT_DONE],

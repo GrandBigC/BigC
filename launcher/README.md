@@ -16,7 +16,7 @@ needs nothing extra.
 | File | What it does |
 |---|---|
 | `Big C.bat` | Opens the launcher window: pick settings, press **PLAY**. Use this one. |
-| `Play.bat` | Plays right away (no window) with the tuned settings. Crash fixes and car fixes are always on. |
+| `Play.bat` | Plays right away (no window) with the tuned settings: crash fixes, car fixes and all the 2026-12-05 fixes (trees, tattoos, guards) on. |
 
 **First run:** a window asks for the main `.exe` of your own copy of the game (Xbox Series
 version, build 1.0.2.1). The path is saved in `system\config.bat`, so you can edit it by
@@ -30,15 +30,15 @@ directly (USB or Bluetooth).
 
 | File | Purpose |
 |---|---|
-| `BigC.ps1`, `profiles\` | The launcher window and saved setting sets (KEY=VALUE text) |
+| `BigC.ps1` | The launcher window (tabs: Performance, Fixes, Display, ...) |
+| `profiles\` | Setting sets (KEY=VALUE text; the first line is the description shown under the dropdown): RECOMMENDED, HIGH-END, PERFORMANCE, LOW-END (untested), 16 GB RAM (untested), Proven defaults |
 | `start.bat` | Base settings, then starts the game (everything calls this) |
 | `settings.bat` | This PC's settings, then calls `tuned.bat` and `bigc-env.bat` |
-| `tuned.bat` | The Big C tuned settings (crash fixes, memory sections, texture fix, car fixes) |
+| `tuned.bat` | The Big C tuned settings (crash fixes, memory sections, texture fix, car fixes, the 2026-12-05 fixes, glass fps panel) |
 | `keymap-default.txt` | Default keyboard/mouse map |
 | `pick-game.ps1` | The first-run "where is the game" window |
 | `fullscreen.ps1` | Borderless fullscreen and hidden cursor |
 | `collect-stats.ps1` | CPU / RAM / VRAM log every 5 s into `logs\` |
-| `game-mode.ps1`, `services.ps1` | Old "game mode" (closes programs and services). No launcher uses it since 2026-12-04 |
 | `fidelityfx\` | AMD FSR / frame generation DLLs (from the Release) and their license |
 
 Made on first run and not part of the repository: `config.bat` (your game path),

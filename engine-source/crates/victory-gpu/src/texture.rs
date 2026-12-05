@@ -144,6 +144,32 @@ impl Last {
 /// and after the hash found a change the guard did not see.
 const HOT_FRAMES: u64 = 64;
 
+/// Patch 32c: every how many frames a partly mapped texture is read while
+/// the guards see no write to it (reading around unmapped pages is slow).
+const PARTIAL_EVERY: u64 = 30;
+
+/// Patch 32c: whether a partly mapped texture last read in frame `at` is
+/// read again in `frame`: once a frame while the guards see writes to it
+/// (`written`), else every [`PARTIAL_EVERY`]th frame. A texture streamed
+/// into pages mapped with another's bytes was read with those, and kept
+/// them for up to 30 frames (~2 s at 15 fps) after its own texels landed:
+/// blocks of noise on the shirt of a close-up, blurry or black textures
+/// while the world streams in. Ported from Miranda 68fcc06 (upstream PR
+/// #1793; also mandy `partial_due`).
+fn partial_due(at: Option<u64>, frame: u64, written: bool) -> bool {
+    at.is_none_or(|at| if written { frame != at } else { frame >= at + PARTIAL_EVERY })
+}
+
+/// Patch 32c: whether a write the guards see makes a partly mapped texture
+/// read again the next frame (`VICTORY_PARTIAL_WRITTEN=1`; off by default:
+/// every 30th frame only, as before; also a `VICTORY_AB` name). Read once
+/// per refresh.
+fn partial_written() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::ab::pick("VICTORY_PARTIAL_WRITTEN")
+        .unwrap_or_else(|| *ON.get_or_init(|| std::env::var("VICTORY_PARTIAL_WRITTEN").is_ok_and(|v| v.trim() == "1")))
+}
+
 /// Whether a guarded texture whose memory the hash found changed although
 /// the guard saw no write is hashed at every check for a while
 /// ([`HOT_FRAMES`]), not every eighth frame. A title that writes such a
@@ -373,6 +399,238 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         crate::list::ensure_state(list, source, before);
     }
     true
+}
+
+/// Patch 34: a level and layer of a title texture the host copied into and
+/// the same level and layer of the texture of a view placed over it, each
+/// with its rows in the buffer [`twin_copy`] copies through: (written host
+/// subresource, its rows, view subresource, its rows).
+type TwinPart = (u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT);
+
+/// The buffer [`twin_copy`] copies through, with the two host copies it was
+/// made for (their addresses) and every level and layer of the view's.
+struct Twin {
+    from: usize,
+    to: usize,
+    buffer: ID3D12Resource,
+    parts: Vec<TwinPart>,
+}
+
+// SAFETY: a device-local buffer only lists record copies with.
+unsafe impl Send for Twin {}
+// SAFETY: as above.
+unsafe impl Sync for Twin {}
+
+/// The copy buffers of [`twin_copy`], by the placed view's texture.
+static TWINS: Mutex<Option<HashMap<usize, Arc<Twin>>>> = Mutex::new(None);
+
+/// Patch 34 (`VICTORY_PLACED_COPIED`): `list` has just copied into title
+/// subresource `source_sub` (`None`: every one) of title texture `source`:
+/// the same goes into `placed`, the texture of a view of `levels` levels the
+/// title placed over it, laid out alike (`crate::resource::placed_twins`),
+/// through a buffer, since the two may be of two block formats. The first
+/// time, and whenever either host copy is another than the one the buffer
+/// was made for, every level of `placed` is copied, made whole first: it
+/// was filled from title memory, which the copy never reached. `placed`
+/// then counts as written by the host ([`host_written_view`]): no upload
+/// from title memory goes over it. False if nothing was recorded. Ported
+/// from lobomfz 914276d; the title's subresource is mapped to the host
+/// copy's own level (523485ba's concern, `crate::resource::host_sub_of`),
+/// and a level the copy does not hold gets no copy.
+pub(crate) fn twin_copy(list: &HostList, placed: This, levels: u32, source: This, source_sub: Option<u32>) -> bool {
+    const COPY_DEST: u32 = 0x400;
+    const COPY_SOURCE: u32 = 0x800;
+    let first = !host_wrote(placed as usize);
+    if first {
+        crate::resource::want_level(placed, 0);
+    }
+    let (Some(to), Some(from)) = (crate::resource::host_resource(placed), crate::resource::host_resource(source)) else {
+        return false;
+    };
+    let Some(host) = host() else { return false };
+    let (to_key, from_key) = (windows::core::Interface::as_raw(to) as usize, windows::core::Interface::as_raw(from) as usize);
+    let kept = {
+        let map = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_ref()
+            .and_then(|map| map.get(&(placed as usize)))
+            .filter(|twin| twin.from == from_key && twin.to == to_key)
+            .cloned()
+    };
+    let (twin, made) = match kept {
+        Some(twin) => (twin, false),
+        None => {
+            let Some(twin) = twin_parts(host, placed, source, from, to, levels) else {
+                twin_copy_left_out(placed, source_sub, "the two host copies are not laid out alike");
+                return false;
+            };
+            let twin = Arc::new(twin);
+            TWINS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_or_insert_with(HashMap::new)
+                .insert(placed as usize, twin.clone());
+            (twin, true)
+        }
+    };
+    let parts: Vec<&TwinPart> = match source_sub {
+        Some(sub) if !first && !made => {
+            // SAFETY: a live texture.
+            let host_levels = u32::from(unsafe { from.GetDesc() }.MipLevels);
+            // The title's subresource is the host copy's own level, which
+            // may begin at a later title level (held levels).
+            let Some(host_sub) = crate::resource::host_sub_of(source, sub, host_levels) else {
+                twin_copy_left_out(placed, source_sub, "the written texture's host copy does not hold that level");
+                return false;
+            };
+            match twin.parts.iter().find(|part| part.0 == host_sub) {
+                Some(part) => vec![part],
+                // A level the view does not show.
+                None => {
+                    twin_copy_left_out(placed, source_sub, "a level the view does not show");
+                    return false;
+                }
+            }
+        }
+        _ => twin.parts.iter().collect(),
+    };
+    crate::list::ensure_state(list, source, COPY_SOURCE);
+    crate::list::ensure_state(list, placed, COPY_DEST);
+    let part = |texture: &ID3D12Resource, index: u32| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: a borrowed pointer the location never releases.
+        pResource: unsafe { std::mem::transmute_copy(texture) },
+        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index },
+    };
+    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
+        // SAFETY: as above.
+        pResource: unsafe { std::mem::transmute_copy(&twin.buffer) },
+        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *row },
+    };
+    let (common, read, written) =
+        (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("twin copy of {source:?} subresource {source_sub:?} into {placed:?} ({} parts)", parts.len()));
+    // SAFETY: an open list and live resources in the states set above; the
+    // buffer holds every part's rows and rests in the common state between
+    // copies, as in `alias`.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(&twin.buffer, common, written)]);
+        for &&(from_sub, ref of_written, _, _) in &parts {
+            list.list.CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, from_sub), None);
+        }
+        list.list.ResourceBarrier(&[crate::host::transition(&twin.buffer, written, read)]);
+        for &&(_, _, to_sub, ref of_read) in &parts {
+            list.list.CopyTextureRegion(&part(to, to_sub), 0, 0, 0, &rows(of_read), None);
+        }
+        list.list.ResourceBarrier(&[crate::host::transition(&twin.buffer, read, common)]);
+    }
+    list.keep(&twin.buffer);
+    host_written_view(placed);
+    crate::counters::fix(crate::counters::X_TWIN_COPIES, 1);
+    // The slots that show the view are made again once the copy has run:
+    // its host copy may be a new one, made whole above.
+    if made && let Some((at, _)) = crate::resource::texture_memory(placed) {
+        crate::descriptor::host::levels_changed_after(at as u64);
+    }
+    true
+}
+
+/// Patch 34: a copy into a view placed over a texture the host copied into
+/// was left out, said for the first few and counted (`twin_left_out`).
+fn twin_copy_left_out(placed: This, sub: Option<u32>, why: &str) {
+    static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    crate::counters::fix(crate::counters::X_TWIN_LEFT_OUT, 1);
+    let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 16 || n.is_power_of_two() {
+        tracing::info!(
+            view = ?placed,
+            subresource = ?sub,
+            left_out = n,
+            why,
+            "a copy into a view placed over a texture the host copied into is left out (VICTORY_PLACED_COPIED)"
+        );
+    }
+}
+
+/// The parts and the buffer of [`twin_copy`] for host copies `from` (of
+/// title texture `source`) and `to` (of `placed`, a view of `levels`
+/// levels): the same dimension and layers, `to` whole and of no more levels
+/// than `from`, and each pair of parts laid out alike. `None` if not.
+fn twin_parts(
+    host: &crate::host::Host,
+    placed: This,
+    source: This,
+    from: &ID3D12Resource,
+    to: &ID3D12Resource,
+    levels: u32,
+) -> Option<Twin> {
+    // SAFETY: live textures.
+    let (of_from, of_to) = unsafe { (from.GetDesc(), to.GetDesc()) };
+    // (A volume's slices are one part.)
+    let layers = |d: &D3D12_RESOURCE_DESC| {
+        if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) }
+    };
+    let (from_levels, to_levels) = (u32::from(of_from.MipLevels), u32::from(of_to.MipLevels));
+    let parts = to_levels * layers(&of_to);
+    if of_from.Dimension != of_to.Dimension
+        || layers(&of_from) != layers(&of_to)
+        || to_levels != levels
+        || to_levels > from_levels
+        || parts == 0
+        || parts > ALIAS_PARTS
+    {
+        return None;
+    }
+    // Each pair laid out apart, at the placement alignment, so the two
+    // chains need not line up as wholes.
+    let mut pairs = Vec::with_capacity(parts as usize);
+    let mut offset = 0u64;
+    for layer in 0..layers(&of_to) {
+        for level in 0..to_levels {
+            let (from_sub, to_sub) = (layer * from_levels + level, layer * to_levels + level);
+            let mut rows = [D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); 2];
+            let mut bytes = [0u64; 2];
+            // SAFETY: plain queries; the out pointers are ours and hold one
+            // layout each.
+            unsafe {
+                host.device.GetCopyableFootprints(&of_from, from_sub, 1, 0, Some(&mut rows[0]), None, None, Some(&mut bytes[0]));
+                host.device.GetCopyableFootprints(&of_to, to_sub, 1, 0, Some(&mut rows[1]), None, None, Some(&mut bytes[1]));
+            }
+            let (fa, fb) = (rows[0].Footprint, rows[1].Footprint);
+            if bytes[0] == 0
+                || bytes[0] != bytes[1]
+                || (fa.Width, fa.Height, fa.Depth, fa.RowPitch) != (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
+            {
+                return None;
+            }
+            rows[0].Offset = offset;
+            rows[1].Offset = offset;
+            pairs.push((from_sub, rows[0], to_sub, rows[1]));
+            offset = offset.checked_add(bytes[0])?.next_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT));
+        }
+    }
+    let buffer = host.uav_buffer(offset)?;
+    crate::host::name(&buffer, || {
+        format!("twin copy {}x{} f{} to f{}", of_from.Width, of_from.Height, of_from.Format.0, of_to.Format.0)
+    });
+    tracing::info!(
+        view = ?placed,
+        texture = ?source,
+        width = of_from.Width,
+        height = of_from.Height,
+        parts,
+        written_levels = from_levels,
+        written_as = of_from.Format.0,
+        read_as = of_to.Format.0,
+        "a view placed over a texture the host copies into: the copies go into its texture too (VICTORY_PLACED_COPIED)"
+    );
+    Some(Twin {
+        from: windows::core::Interface::as_raw(from) as usize,
+        to: windows::core::Interface::as_raw(to) as usize,
+        buffer,
+        parts: pairs,
+    })
 }
 
 /// Whether a texture refresh that finds the runtime remapping title memory
@@ -646,8 +904,91 @@ pub(crate) fn host_written(resource: This) {
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(at as u64, (bytes, words[4], words[6], words[7], words[8], resource as usize));
         }
+        if !at.is_null() {
+            aliases_of_written(at as u64, &words, resource as usize);
+        }
     }
 }
+
+/// Patch 29, decals step 1 (log only): the host GPU has copied into the
+/// texture at `address` (description words `written`) for the first time.
+/// Says so, once per pair of descriptions, for every other texture the
+/// title placed at the same address with another width, height, levels or
+/// format: the title's decoration bake copies into a block-compressed
+/// atlas and samples it through such a view (another block format or level
+/// count), which has a host copy of its own, filled from title memory that
+/// the copy never wrote: a plain shirt, no tattoo (the review's cause 1;
+/// lobomfz 914276d). Views placed after this copy are told of by
+/// [`placed_in_host_written`]. Counted as `alias_pairs` in the counters
+/// line. The first 3 pairs of descriptions are said as WARN with their
+/// shapes; after that one INFO line at most every 5 s says how many more
+/// pairs there were (the title bakes into many atlases: a line per pair was
+/// many a second).
+#[cfg(windows)]
+fn aliases_of_written(address: u64, written: &[u32; 14], resource: usize) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::{Duration, Instant};
+    /// How many pairs are said in full before the count takes over.
+    const SAID_MOST: usize = 3;
+    /// How often the count of the pairs since the last line is said.
+    const SUMMARY_EVERY: Duration = Duration::from_secs(5);
+    static SAID: Mutex<std::collections::BTreeSet<([u32; 4], [u32; 4])>> = Mutex::new(std::collections::BTreeSet::new());
+    /// Pairs not said in full since the last summary line.
+    static MORE: AtomicU64 = AtomicU64::new(0);
+    /// When the last summary line was said (None: never; the first one goes
+    /// out at once).
+    static SUMMARY_AT: Mutex<Option<Instant>> = Mutex::new(None);
+    let shape = |d: &[u32; 14]| [d[4], d[6], d[7], d[8]];
+    let mine = shape(written);
+    for (desc, other) in crate::resource::placed_views_at(address) {
+        let theirs = shape(&desc);
+        if other == resource || theirs == mine {
+            continue;
+        }
+        crate::counters::fix(crate::counters::X_ALIAS_PAIRS, 1);
+        let new = {
+            let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+            said.len() < SAID_MOST && said.insert((mine, theirs))
+        };
+        if !new {
+            MORE.fetch_add(1, Relaxed);
+            let due = {
+                let mut at = SUMMARY_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let due = at.is_none_or(|t| now.duration_since(t) >= SUMMARY_EVERY);
+                if due {
+                    *at = Some(now);
+                }
+                due
+            };
+            if due {
+                let more = MORE.swap(0, Relaxed);
+                tracing::info!(
+                    more,
+                    "DECAL ALIAS: more host-copied textures with a placed view at the same address described otherwise, since the last such line (the first {SAID_MOST} pairs were said in full; alias_pairs in the counters line counts them all)"
+                );
+            }
+        } else {
+            tracing::warn!(
+                address = format_args!("{address:#x}"),
+                written_width = mine[0],
+                written_height = mine[1],
+                written_layers_levels = format_args!("{:#x}", mine[2]),
+                written_format = mine[3],
+                view_width = theirs[0],
+                view_height = theirs[1],
+                view_layers_levels = format_args!("{:#x}", theirs[2]),
+                view_format = theirs[3],
+                written_resource = format_args!("{resource:#x}"),
+                view_resource = format_args!("{other:#x}"),
+                "DECAL ALIAS: the host copied into a texture that another placed view at the same address describes otherwise; that view's host copy never gets the copy (patch 29 detector; patch 34 VICTORY_PLACED_COPIED=1 copies into it too)"
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn aliases_of_written(_address: u64, _written: &[u32; 14], _resource: usize) {}
 
 /// The title memory of textures the host copied into, by address: bytes
 /// and description words 4, 6, 7 and 8 (width, height, layers and levels,
@@ -691,6 +1032,17 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
     }
 }
 
+/// Patch 34: `view`, the texture of a view the title placed over a texture
+/// the host copied into, holds that texture's levels now ([`twin_copy`]):
+/// it counts as written by the host ([`host_wrote`]), so nothing fills it
+/// from title memory again. Not entered by address ([`HOST_WRITTEN_AT`]):
+/// the texture at that address the title copies into stays the one the
+/// views placed there read.
+pub(crate) fn host_written_view(view: This) {
+    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    set.get_or_insert_with(Default::default).insert(view as usize);
+}
+
 /// Whether the host GPU wrote `resource` by a copy or resolve
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
@@ -718,6 +1070,12 @@ pub(crate) fn forget(resource: usize) {
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
+    }
+    drop(through);
+    // Patch 34: its twin copy buffer, if it was a view copied into.
+    let mut twins = TWINS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(twins) = twins.as_mut() {
+        twins.remove(&resource);
     }
 }
 
@@ -1349,12 +1707,15 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        // Patch 32c: the guard saw a write since the last check.
+        let mut seen = false;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
             const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            seen = !unwritten;
             if !last.incomplete {
                 last.asked = now;
             }
@@ -1403,11 +1764,25 @@ impl Staging {
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // shortcut: read again at most every 30 frames while the guards
+            // see no write ([`partial_due`]): a change they miss shows up
+            // to 30 frames late. Patch 32c (`VICTORY_PARTIAL_WRITTEN=1`): a
+            // write they saw has it read again the next frame.
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            let soon = seen && partial_written();
+            if !partial_due(last.partial, frame, soon) {
+                if soon {
+                    // Read in the next frame: the write is not forgotten.
+                    last.asked = 0;
+                    crate::counters::fix(crate::counters::X_PARTIAL_SOON, 1);
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| {
+                        tracing::info!(frame, "the first partly mapped texture held for a read next frame after a write the guards saw (VICTORY_PARTIAL_WRITTEN=1)");
+                    });
+                } else if seen && last.partial.is_some_and(|at| frame != at) {
+                    // (Counting only: what the switch would have read.)
+                    crate::counters::fix(crate::counters::X_PARTIAL_WOULD, 1);
+                }
                 return 0;
             }
             last.partial = Some(frame);
@@ -2602,5 +2977,25 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+#[cfg(test)]
+mod partial_tests {
+    use super::partial_due;
+
+    /// Patch 32c: a partly mapped texture read with the bytes its pages
+    /// held before its texels landed is read again the frame after the
+    /// guards see the write, not 30 frames later; with no write, every
+    /// 30th frame.
+    #[test]
+    fn a_partly_mapped_texture_is_read_again_after_a_write() {
+        assert!(partial_due(None, 100, false));
+        assert!(partial_due(None, 100, true));
+        assert!(!partial_due(Some(100), 100, true));
+        assert!(partial_due(Some(100), 101, true));
+        assert!(!partial_due(Some(100), 101, false));
+        assert!(!partial_due(Some(100), 129, false));
+        assert!(partial_due(Some(100), 130, false));
     }
 }

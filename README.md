@@ -24,11 +24,76 @@ ready to play:
 1. Go to **Releases** (right side of this page) and download the latest `Big C` zip.
 2. Unzip it anywhere (a short path without special characters is best).
 3. Run `Big C.bat`. The first time, it asks for your game's main `.exe`.
-4. The profile **"SMOOTH MAX (recommended)"** is picked for you: press **Load**, then **PLAY**.
+4. The profile **"RECOMMENDED - Smooth + all fixes"** is picked for you: press **Load**, then
+   **PLAY**. `Play.bat` (no window) uses the same fixes.
 
 The first sessions stutter while shaders are built (or press **PRE-HEAT SHADERS** once). After
 that they are cached.
 
+Questions, crash reports, screenshots: **[Join Fluxer](https://fluxer.gg/GvltmZvo)**.
+
+### New in the final update (2026-12-05)
+
+- **Trees and props stop blinking.** Trees, bushes, fences and props no longer blink or pop in,
+  also on RX 6000 cards where they vanished at some camera angles.
+- **Tattoos and shirt prints are back.** Tattoos, T-shirt prints, logos and jersey numbers show.
+- **More crash and freeze guards.** A culling crash guard, a freeze guard and an AMD shader
+  cache start guard.
+- **New fps panel.** A see-through glass panel (F3) with CPU clock and, on AMD cards, GPU
+  temperature and clocks. Size and see-through are in the Display tab.
+- **Profiles for each kind of PC**, with a short line under the dropdown that says who each one
+  is for.
+- The fixes cost some fps. If you want the most fps, pick **PERFORMANCE**.
+
+### Profiles
+
+| Profile | Who it is for | What it does |
+|---|---|---|
+| **RECOMMENDED - Smooth + all fixes** | Most players | SMOOTH MAX settings plus every fix and guard. A little less fps than PERFORMANCE. |
+| **HIGH-END - Best looks** | 12 GB+ graphics card, 32 GB RAM, fast CPU | RECOMMENDED plus a fixed 1920x1080 output. Sharp textures and frame generation on. |
+| **PERFORMANCE - Fastest, no visual fixes** | Players who want the most fps | SMOOTH MAX only. Picture fixes off (trees may blink, no tattoos or prints). Crash and freeze guards stay on. |
+| **LOW-END - 8 GB VRAM, 16 GB RAM (untested)** | 8 GB graphics card, 16 GB RAM | Smaller memory budgets, 512 textures, picture fixes off, guards on. |
+| **16 GB RAM - 10-12 GB card (untested)** | 16 GB RAM with a 10-12 GB card | Uses less RAM: 512 textures, smaller spares, picture fixes off, guards on. |
+| Proven defaults | Anyone who wants the plain tuned settings | Exactly what `Play.bat` uses (all fixes on). |
+
+The two untested profiles have not been run on a real 8 GB card or a 16 GB PC yet. Please
+report how they run on Fluxer.
+
+Ray tracing in this build is software only (no hardware RT yet). On RX 6000 it costs a lot of
+fps for little visible change, so no profile turns it on. Leave it off.
+
+### The Fixes tab
+
+All of these are off in the engine unless set. `tuned.bat` turns them all on (= RECOMMENDED).
+
+| Fix | What it does | Switch |
+|---|---|---|
+| Tree & prop blink fix | Stops trees, bushes, fences and props blinking or popping in. Costs some CPU. | `VICTORY_RAW_MOVE_PROBE=1` |
+| Tree flicker fix (camera angle) | RX 6000: trees and props no longer vanish at some camera angles. | `VICTORY_PLACED_BY_VIEW=1` |
+| Tattoos & shirt prints | Shows tattoos, T-shirt prints, logos, jersey numbers. Extra GPU copies. | `VICTORY_PLACED_COPIED=1` |
+| Tattoo/print paint shaders | Lets all decal paint shaders get their textures (goes with the one above). | `VICTORY_BAKE_BY_NAME=1` |
+| Streaming texture refresh | Fixes blurry or black textures while the world loads in. A bit more CPU. | `VICTORY_PARTIAL_WRITTEN=1` |
+| Crash guard (culling) | Guards against a known crash. 16 = recommended; much higher may hide props. | `VICTORY_CULL_FLOOR_MB=16` |
+| Freeze guard | Stops a rare endless wait. | `VICTORY_RELAY_IDLE_GIVEUP=1` |
+| Shader cache start guard | Avoids an AMD driver crash at start with some cache sizes. | `VICTORY_LIBRARY_PAGE_SAFE=1` |
+| Reuse memory windows | Reuses buffers instead of making new ones. Aims at hitches (gain not measured). | `VICTORY_WINDOW_SPARE_MB=256` |
+
+### Requirements
+
+- Windows 10 version 1909 or newer, or Windows 11, 64-bit.
+- A CPU with AVX2 (Intel Haswell 2013 or newer, any AMD Ryzen).
+- **32 GB RAM recommended.** 16 GB works only with a big page file: set the Windows page file
+  to *System managed* on an NVMe drive with at least 20 GB free, and close other programs.
+- Turn on **XMP / EXPO** for your RAM in the BIOS (slow RAM costs a lot of fps here).
+- Keep the **`D3D12` folder next to the exe**. Windows 10 needs it (its own DirectX 12 is too old).
+- Your own copy of the game (Xbox Series version).
+
+### Frame generation note
+
+Frame generation makes the picture look about twice as smooth, but below about **25 real fps**
+it can ghost and smear around moving things. If that bothers you, lower the output size in the
+Display tab or turn frame generation off. ML frame generation needs an **RX 9000** card; on
+other cards FSR 3 frame generation runs instead.
 ## What is in the repo and what is only in the Release
 
 | Part | In the repo | In the Release zip | Can you build it from this repo? |

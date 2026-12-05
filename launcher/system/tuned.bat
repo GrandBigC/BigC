@@ -44,7 +44,9 @@ set "VICTORY_COMPILER_GUARD_WIDE=1"
 set "VICTORY_PANEL_BRAND=BIG C"
 rem 2026-12-01 18:45: patch 07: native 1:1 mouse camera hook + Big C neon fps panel
 set "VICTORY_NATIVE_MOUSE=0"
-set "VICTORY_PANEL_STYLE=bigc"
+set "VICTORY_PANEL_STYLE=vice"
+set "VICTORY_PANEL_GLASS=1"
+set "VICTORY_PANEL_SENSORS=2"
 set "VICTORY_MOUSE_SENS=0.8"
 rem 2026-12-01 19:45: user plays controller -> native mouse + keys OFF (no extra ms)
 rem 2026-12-01 19:10: patch 08: keys go to the game's own actions (Shift = sprint etc.)
@@ -63,3 +65,19 @@ set "VICTORY_WC_NO_BACK_MIN_KB=256"
 rem 2026-12-02 23:55 patch 19: the card pre-copies the copy-back ranges, so the copy-back crash fix (MIN_KB=256) costs ~nothing.
 rem Bench: GPU 6.9 vs 12-14 ms, copy-back 5 vs 14-16 ms, frame p50 48.5 vs 54 ms; 35 min soak clean. Remove this line to go back to the slow way.
 set "VICTORY_CB_PREFETCH=1"
+rem 2026-12-05: fps panel size for the new glass look (engine default 65 was too big at 1080p/1440p)
+set "VICTORY_PANEL_SCALE=55"
+rem 2026-12-05 final update (= RECOMMENDED): the new fixes. All are OFF in the engine unless set here.
+rem Tested 12-05 all on: tattoos and shirt prints back, tree blinking fixed, fps a bit lower. The launcher's PERFORMANCE profile turns the picture fixes off.
+rem picture fixes: trees/props blink and pop-in, trees by camera angle (RX 6000), tattoos/prints, their paint shaders, streaming textures
+set "VICTORY_RAW_MOVE_PROBE=1"
+set "VICTORY_PLACED_BY_VIEW=1"
+set "VICTORY_PLACED_COPIED=1"
+set "VICTORY_BAKE_BY_NAME=1"
+set "VICTORY_PARTIAL_WRITTEN=1"
+rem reuse memory windows (aims at hitches, gain not measured)
+set "VICTORY_WINDOW_SPARE_MB=256"
+rem safety guards: culling crash (+0x4e9b5xx), rare endless wait, AMD shader cache start crash
+set "VICTORY_CULL_FLOOR_MB=16"
+set "VICTORY_RELAY_IDLE_GIVEUP=1"
+set "VICTORY_LIBRARY_PAGE_SAFE=1"

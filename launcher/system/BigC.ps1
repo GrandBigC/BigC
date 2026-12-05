@@ -12,12 +12,15 @@
 #
 #  Self-test without a window (never touches the system folder, never starts anything):
 #    powershell -NoProfile -ExecutionPolicy Bypass -STA -File BigC.ps1 -DryRun -OutDir C:\some\folder [-Set "VICTORY_AMBIENT=1.0;RT=1;CONSOLE=series-x"]
+#  Look at the window without opening it (PNG of every page and tab):
+#    powershell -NoProfile -ExecutionPolicy Bypass -STA -File BigC.ps1 -Snapshot C:\some\folder
 # ============================================================================
 param(
     [switch]$DryRun,
     [string]$OutDir = '',
     [string[]]$Set = @(),
-    [switch]$SelfTest     # builds the real window and controls, drives the handlers, never shows it, never launches anything
+    [switch]$SelfTest,    # builds the real window and controls, drives the handlers, never shows it, never launches anything
+    [string]$Snapshot = ''   # folder: renders the real window (every page and tab) to PNG files there, never shows it, never launches anything
 )
 
 $ErrorActionPreference = 'Stop'
@@ -79,6 +82,28 @@ $Options = @(
     @{ Tab='Performance'; Env='VICTORY_SKIP_INTRO'; Label='Skip the intro videos'; Type='bool'; On='1'; Off='0'; Default='1'
        Tip='Skips the intro videos.' }
 
+    # ---- Fixes (2026-12-05 final update: all OFF in the engine unless set; tuned.bat turns them on = RECOMMENDED) ----
+    @{ Tab='Fixes'; Group='Picture fixes (cost some fps)'; Env='VICTORY_RAW_MOVE_PROBE'; Label='Tree & prop blink fix'; Type='bool'; On='1'; Off=''; Default='1'; Proven=$true
+       Tip='Stops trees, bushes, fences and props blinking or popping in (their position data is no longer dropped). Costs some CPU. Tested 2026-12-05: tree blinking gone.' }
+    @{ Tab='Fixes'; Group='Picture fixes (cost some fps)'; Env='VICTORY_PLACED_BY_VIEW'; Label='Tree flicker fix (camera angle)'; Type='bool'; On='1'; Off=''; Default='1'
+       Tip='For RX 6000 cards: trees and props that vanish or flicker depending on the camera angle.' }
+    @{ Tab='Fixes'; Group='Picture fixes (cost some fps)'; Env='VICTORY_PLACED_COPIED'; Label='Tattoos & shirt prints'; Type='bool'; On='1'; Off=''; Default='1'; Proven=$true
+       Tip='Shows tattoos, T-shirt prints, logos and jersey numbers. Makes extra copies on the graphics card. Tested 2026-12-05: tattoos and prints are back.' }
+    @{ Tab='Fixes'; Group='Picture fixes (cost some fps)'; Env='VICTORY_BAKE_BY_NAME'; Label='Tattoo/print paint shaders'; Type='bool'; On='1'; Off=''; Default='1'; Proven=$true
+       Tip='Lets every decal paint shader get its textures. Goes with "Tattoos & shirt prints".' }
+    @{ Tab='Fixes'; Group='Picture fixes (cost some fps)'; Env='VICTORY_PARTIAL_WRITTEN'; Label='Streaming texture refresh'; Type='bool'; On='1'; Off=''; Default='1'
+       Tip='Fixes blurry or black textures while the world streams in. Costs a bit more CPU.' }
+    @{ Tab='Fixes'; Group='Safety guards (cheap, keep on)'; Env='VICTORY_CULL_FLOOR_MB'; Label='Crash guard (culling)'; Type='choice'; Default='16'
+       Values=@('|off','16|16 MB (recommended)')
+       Tip='Guards against a known crash (at +0x4e9b5xx). 16 is the recommended value; a much higher value may hide props.' }
+    @{ Tab='Fixes'; Group='Safety guards (cheap, keep on)'; Env='VICTORY_RELAY_IDLE_GIVEUP'; Label='Freeze guard'; Type='bool'; On='1'; Off=''; Default='1'
+       Tip='Stops a rare endless wait (the game freezes and never comes back).' }
+    @{ Tab='Fixes'; Group='Safety guards (cheap, keep on)'; Env='VICTORY_LIBRARY_PAGE_SAFE'; Label='Shader cache start guard'; Type='bool'; On='1'; Off=''; Default='1'
+       Tip='Avoids an AMD driver crash at start that happens with some shader cache sizes.' }
+    @{ Tab='Fixes'; Group='Smoothness (untested gain)'; Env='VICTORY_WINDOW_SPARE_MB'; Label='Reuse memory windows'; Type='choice'; Default='256'
+       Values=@('|off','256|256 MB (recommended)','512|512 MB','1024|1024 MB')
+       Tip='Reuses memory buffers instead of making new ones. Aims at hitches. The gain is not measured yet.' }
+
     # ---- Display ----
     @{ Tab='Display'; Env='VICTORY_OUTPUT'; Label='Output resolution'; Type='choice'; Default=''
        Values=@('|game setting (normal)','1280x720|1280x720 (fastest, blurry)','1664x936|1664x936 (faster)','1920x1080|1920x1080','2560x1440|2560x1440 (Series X only, heavy)','3840x2160|3840x2160 (Series X only, heaviest)')
@@ -88,7 +113,7 @@ $Options = @(
        Tip='Which AMD upscaler sharpens the picture. FSR 4 looks best; FSR 3.1 costs less on RX 6000 cards.' }
     @{ Tab='Display'; Env='VICTORY_UPSCALER'; Label='Series X upscaler'; Type='choice'; Default=''
        Values=@('|automatic (Series X: AMD FSR, so frame gen works)','6|game''s own upscaler (Series X: no frame gen)','7|AMD FSR always')
-       Tip='Series X normally uses the game''s own upscaler, and frame gen cannot hook into that. Automatic writes VICTORY_UPSCALER=7 when Console is Series X (tested 2026-12-04: frame gen on, about 12 real / 25 shown fps). On Series X AMD FSR draws at the full output size (no upscale), so it is heavier than Series S. Series S is not changed.' }
+       Tip='Series X normally uses the game''s own upscaler, and frame gen cannot hook into that. Automatic writes VICTORY_UPSCALER=7 when Console is Series X (tested 2026-12-04: frame gen on, about 12 real / 25 shown fps), with 1080p output when no size is picked; at 4K it keeps the game''s own upscaler (AMD FSR at native 4K crashes). On Series X AMD FSR draws at the full output size (no upscale), so it is heavier than Series S. Series S is not changed.' }
 
     # ---- Graphics & Lighting ----
     @{ Tab='Graphics & Lighting'; Env='VICTORY_AMBIENT'; Label='Ambient light (indoors fill)'; Type='slider'; Min=0.5; Max=1.5; Step=0.05; Format='0.##'; Default='0.75'
@@ -103,17 +128,26 @@ $Options = @(
     @{ Tab='Graphics & Lighting'; Env='VICTORY_KEEP_SHOWN'; Label='Waiting texture slot shows'; Type='choice'; Default='1'
        Values=@('0|0 = nothing (black)','1|1 = the old texture (default: part of the car fix)','2|2 = any texture of the same size (may cause the invisible car bug)')
        Tip='What a surface shows while its real picture is still loading. 2 = normal, may show a wrong picture for a moment (suspect for invisible cars after a crash). 1 = only a close match.' }
-    @{ Tab='Graphics & Lighting'; Env='VICTORY_PANEL'; Label='Fps panel (F3)'; Type='bool'; On='1'; Off='0'; Default='1'
+    @{ Tab='Display'; Group='Fps panel (F3)'; Env='VICTORY_PANEL'; Label='Fps panel (F3)'; Type='bool'; On='1'; Off='0'; Default='1'
        Tip='Small fps and memory box in the corner. F3 in game turns it on and off.' }
-    @{ Tab='Graphics & Lighting'; Env='VICTORY_PANEL_POS'; Label='Panel corner'; Type='choice'; Default='top-right'
+    @{ Tab='Display'; Group='Fps panel (F3)'; Env='VICTORY_PANEL_POS'; Label='Panel corner'; Type='choice'; Default='top-right'
        Values=@('top-left|top left','top-right|top right','bottom-left|bottom left','bottom-right|bottom right')
        Tip='Corner for the fps box.' }
-    @{ Tab='Graphics & Lighting'; Env='VICTORY_PANEL_STYLE'; Label='Fps box style'; Type='choice'; Default='bigc'
-       Values=@('|classic','bigc|Big C (neon)')
-       Tip='Look of the fps box. Big C = dark purple, pink border, big pink fps number, teal labels.' }
-    @{ Tab='Graphics & Lighting'; Group='Ray tracing (experimental, never run on this PC yet)'; Env='VICTORY_BVH_BUILDER'; Label='Ray tracing (experimental)'; Type='bool'; On='1'; Off=''; Default=''
+    @{ Tab='Display'; Group='Fps panel (F3)'; Env='VICTORY_PANEL_STYLE'; Label='Fps box style'; Type='choice'; Default='vice'
+       Values=@('|classic','bigc|Big C (neon)','vice|new glass look (normal)')
+       Tip='Look of the fps box. Big C = dark purple, pink border, big pink fps number, teal labels. New glass look = wider box with smooth text; the sliders below set its size and see-through.' }
+    @{ Tab='Display'; Group='Fps panel (F3)'; Env='VICTORY_PANEL_GLASS'; Label='See-through panel'; Type='bool'; On='1'; Off=''; Default='1'
+       Tip='The game shows through the fps box (new glass look only).' }
+    @{ Tab='Display'; Group='Fps panel (F3)'; Env='VICTORY_PANEL_SCALE'; Label='Panel size (%)'; Type='slider'; Min=40; Max=150; Step=5; Format='0'; Default='55'
+       Tip='Size of the fps box in percent (new glass look only). 55 = normal here; the engine uses 65 when not set.' }
+    @{ Tab='Display'; Group='Fps panel (F3)'; Env='VICTORY_PANEL_ALPHA'; Label='Panel see-through (%)'; Type='slider'; Min=0; Max=100; Step=5; Format='0'; Default='40'
+       Tip='How solid the glass is: 0 = fully clear, 100 = solid. The text stays solid. 40 = normal.' }
+    @{ Tab='Display'; Group='Fps panel (F3)'; Env='VICTORY_PANEL_SENSORS'; Label='Panel clocks and temps'; Type='choice'; Default='2'
+       Values=@('|off','1|CPU clock','2|CPU clock + AMD GPU temp and clocks (normal)')
+       Tip='Extra rows in the fps box (new glass look only). The GPU part needs an AMD card; on other cards it stays empty.' }
+    @{ Tab='Graphics & Lighting'; Group='Ray tracing (software, leave off)'; Env='VICTORY_BVH_BUILDER'; Label='Ray tracing (software, leave off)'; Type='bool'; On='1'; Off=''; Default=''
        Apply=@{ VICTORY_MEMORY_CARD_MB='1024'; VICTORY_AMBIENT_RT='1.5'; VICTORY_TEXTURE_MAX='512'; VICTORY_CARD_BUFFERS_MB='768'; VICTORY_WINDOWS_BAR_MB='512'; VICTORY_BVH_QUARANTINE='1'; VICTORY_TEXTURE_KEEP='0' }
-       Tip='WARNING, test only. Turns on ray tracing (real light and reflections). Looks great but slower (about 10-14 fps standing) and can crash. Pre-heat first. Ticking it also sets the memory-saving RT settings; unticking puts them back. Stop if the game crashes or goes very slow.' }
+       Tip='Software ray tracing (no hardware RT yet). On RX 6000 it costs a lot of FPS for little visible change. Leave off. Ticking it also sets the memory-saving RT settings; unticking puts them back.' }
     @{ Tab='Graphics & Lighting'; Group='Faster memory checks (test)'; Env='VICTORY_ASK_SPREAD'; Label='Spread the memory checks (test)'; Type='bool'; On='1'; Off=''; Default=''
        Tip='Test switch: spreads out memory checks over the frame. Not tested yet. Watch fps and the picture.' }
     @{ Tab='Graphics & Lighting'; Group='Faster memory checks (test)'; Env='VICTORY_ASK_NORESET'; Label='Do not reset the memory checks (test)'; Type='bool'; On='1'; Off=''; Default=''
@@ -142,12 +176,12 @@ $Options = @(
        Values=@('512|512','768|768 (for ray tracing)','1024|1024 (normal)','1280|1280 (old setting)')
        Tip='Video memory for game data copies. 1024 = normal, 768 for ray tracing.' }
     @{ Tab='Textures / VRAM'; Env='VICTORY_CARD_WINDOWS_MB'; Label='Card windows (MB)'; Type='choice'; Default='768'
-       Values=@('512|512','768|768 (normal)','1024|1024')
+       Values=@('0|0 = none on the card (8 GB cards)','512|512','768|768 (normal)','1024|1024')
        Tip='Video memory for other game data. 768 = normal.' }
     @{ Tab='Textures / VRAM'; Env='VICTORY_CARD_WINDOWS_PERCENT'; Label='Card windows (% cap)'; Type='slider'; Min=50; Max=90; Step=5; Format='0'; Default='70'
        Tip='Limit for that data in percent. Keep 70; higher ran out of memory.' }
     @{ Tab='Textures / VRAM'; Env='VICTORY_WINDOWS_BAR_MB'; Label='BAR windows (MB)'; Type='choice'; Default='1024'
-       Values=@('512|512 (for ray tracing)','768|768','1024|1024 (normal)')
+       Values=@('256|256 (8 GB cards)','512|512 (for ray tracing)','768|768','1024|1024 (normal)')
        Tip='Fast video memory window. 1024 = normal, 512 for ray tracing.' }
     @{ Tab='Textures / VRAM'; Env='VICTORY_PC_HOLES'; Label='Texture overflow fix'; Type='bool'; On='1'; Off=''; Default='1'; Proven=$true
        Tip='Texture fix: fills empty gaps in video memory. Measured: more fps, far fewer stutters, no more blank textures. Keep on.' }
@@ -159,6 +193,28 @@ $Options = @(
     @{ Tab='Textures / VRAM'; Env='VICTORY_FILE_PHYSICAL'; Label='Title memory backing'; Type='choice'; Default='0'
        Values=@('0|RAM (normal)','1|file on disk (16 GB PCs)','auto|auto')
        Tip='Where the console memory lives. RAM (off) is fast. A disk file gave big stutters.' }
+    @{ Tab='Textures / VRAM'; Group='Low-end memory (8 GB card or 16 GB RAM, untested)'; Env='VICTORY_VRAM_MODE'; Label='Graphics card size'; Type='choice'; Default=''
+       Values=@('|automatic (normal)','8|8 GB card','12|12 GB card','16|16 GB card','24|24 GB card')
+       Tip='Forces the engine''s memory plan for this card size. Automatic reads the card. 8 = also sets the hidden 8 GB values no other switch can set.' }
+    @{ Tab='Textures / VRAM'; Group='Low-end memory (8 GB card or 16 GB RAM, untested)'; Env='VICTORY_CARD_BUFFERS_MIN_KB'; Label='Smallest card copy (KB)'; Type='choice'; Default='256'
+       Values=@('256|256 (normal)','512|512 (8 GB cards)')
+       Tip='Game data smaller than this stays in RAM instead of getting a copy on the card.' }
+    @{ Tab='Textures / VRAM'; Group='Low-end memory (8 GB card or 16 GB RAM, untested)'; Env='VICTORY_WINDOWS_BAR_PERCENT'; Label='BAR windows (% cap)'; Type='choice'; Default=''
+       Values=@('|code default (normal)','72|72 (8 GB cards)')
+       Tip='Upper limit for the fast BAR window memory, in % of the card.' }
+    @{ Tab='Textures / VRAM'; Group='Low-end memory (8 GB card or 16 GB RAM, untested)'; Env='VICTORY_ROOM_REAL'; Label='Strict texture room'; Type='bool'; On='1'; Off=''; Default=''
+       Tip='Near the memory limit, gaps alone do not count as room for new textures. Keeps a small card from overfilling. Turn off if textures stay blurry or black.' }
+    @{ Tab='Textures / VRAM'; Group='Low-end memory (8 GB card or 16 GB RAM, untested)'; Env='VICTORY_RAM_TIGHT_WINDOWS'; Label='Tight RAM mode'; Type='bool'; On='1'; Off=''; Default=''
+       Tip='For PCs with 24 GB RAM or less only. Puts memory windows on the card first when RAM is short. On 32 GB PCs it hurts textures: keep off there.' }
+    @{ Tab='Textures / VRAM'; Group='Low-end memory (8 GB card or 16 GB RAM, untested)'; Env='VICTORY_SEGMENT_TIGHT'; Label='Shared memory trim point (%)'; Type='choice'; Default='92'
+       Values=@('85|85 (16 GB PCs)','92|92 (normal)')
+       Tip='When shared (system) memory used by the card passes this %, idle work buffers are freed.' }
+    @{ Tab='Textures / VRAM'; Group='Low-end memory (8 GB card or 16 GB RAM, untested)'; Env='VICTORY_SEND_SPARE_MB'; Label='Spare upload memory (MB)'; Type='choice'; Default='128'
+       Values=@('24|24 (16 GB PCs)','128|128 (normal)')
+       Tip='Upload memory kept ready for reuse. Less = less RAM used.' }
+    @{ Tab='Textures / VRAM'; Group='Low-end memory (8 GB card or 16 GB RAM, untested)'; Env='VICTORY_SCRATCH_SPARE_MB'; Label='Spare scratch memory (MB)'; Type='choice'; Default='128'
+       Values=@('16|16 (16 GB PCs)','128|128 (normal)')
+       Tip='Scratch memory kept ready for reuse. Less = less RAM used.' }
 
     # ---- Input ----
     @{ Tab='Input'; Env='VICTORY_KBM_PC'; Label='Keyboard + mouse (PC layout)'; Type='bool'; On='1'; Off='0'; Default='1'; Proven=$true
@@ -253,10 +309,31 @@ $Plain = @{
     'VICTORY_KEEP_SHOWN' = 'What a surface shows while its picture is still loading: black, the old picture, or any picture of the same size. The last one may cause the invisible car bug.'
     'VICTORY_PANEL' = 'Shows the fps counter. Press F3 in game to hide or show it.'
     'VICTORY_PANEL_POS' = 'Which corner the fps counter sits in.'
-    'VICTORY_PANEL_STYLE' = 'Look of the fps counter.'
+    'VICTORY_PANEL_STYLE' = 'Look of the fps counter. New glass look = the new see-through box.'
+    'VICTORY_PANEL_GLASS' = 'The game shows through the fps box.'
+    'VICTORY_PANEL_SCALE' = 'How big the fps box is.'
+    'VICTORY_PANEL_ALPHA' = 'How see-through the fps box is. Lower = clearer.'
+    'VICTORY_PANEL_SENSORS' = 'Adds CPU clock, and on AMD cards the GPU temperature and clocks, to the fps box.'
+    'VICTORY_RAW_MOVE_PROBE' = 'Stops trees, bushes, fences and props blinking or popping in. Costs some CPU.'
+    'VICTORY_PLACED_BY_VIEW' = 'RX 6000 cards: stops trees and props vanishing at some camera angles.'
+    'VICTORY_PLACED_COPIED' = 'Shows tattoos, T-shirt prints, logos and jersey numbers. Uses a bit more graphics card work.'
+    'VICTORY_BAKE_BY_NAME' = 'Lets all tattoo and print shaders get their textures. Goes with the one above.'
+    'VICTORY_PARTIAL_WRITTEN' = 'Fixes blurry or black textures while the world loads in. A bit more CPU.'
+    'VICTORY_CULL_FLOOR_MB' = 'Guards against a known crash. 16 = recommended. Much higher may hide props.'
+    'VICTORY_RELAY_IDLE_GIVEUP' = 'Stops a rare freeze where the game waits forever.'
+    'VICTORY_LIBRARY_PAGE_SAFE' = 'Avoids an AMD driver crash at start with some shader cache sizes.'
+    'VICTORY_WINDOW_SPARE_MB' = 'Reuses memory instead of making new memory. Aims at hitches; the gain is not measured yet.'
+    'VICTORY_VRAM_MODE' = 'Tell the engine your graphics card size. Automatic is right for most cards.'
+    'VICTORY_CARD_BUFFERS_MIN_KB' = 'Small game data stays in RAM. 512 saves card memory on 8 GB cards.'
+    'VICTORY_WINDOWS_BAR_PERCENT' = 'Limit for the fast shared memory lane. 72 for 8 GB cards.'
+    'VICTORY_ROOM_REAL' = 'Stops a small card from overfilling with textures. Off if textures stay blurry.'
+    'VICTORY_RAM_TIGHT_WINDOWS' = 'Only for 16-24 GB RAM PCs. Keep off with 32 GB.'
+    'VICTORY_SEGMENT_TIGHT' = 'When to free idle buffers in shared memory. 85 for 16 GB PCs.'
+    'VICTORY_SEND_SPARE_MB' = 'Spare upload memory. 24 saves RAM on 16 GB PCs.'
+    'VICTORY_SCRATCH_SPARE_MB' = 'Spare scratch memory. 16 saves RAM on 16 GB PCs.'
     'VICTORY_NATIVE_MOUSE' = 'Mouse moves the camera directly. Best mouse feel.'
     'VICTORY_NATIVE_KEYS' = 'Standard PC keys (Shift sprint, Q cover...).'
-    'VICTORY_BVH_BUILDER' = 'Ray tracing: real light, shadows and reflections. Gorgeous, lower fps, experimental, may crash.'
+    'VICTORY_BVH_BUILDER' = 'Software ray tracing (no hardware RT yet). On RX 6000 it costs a lot of FPS for little visible change. Leave off.'
     'VICTORY_ASK_SPREAD' = 'Test idea for less stutter. Unproven, try it and see.'
     'VICTORY_ASK_NORESET' = 'Test idea for less stutter. Unproven, try it and see.'
     'VICTORY_MEMORY_CARD_MB' = 'Video memory set aside for ray tracing data. 1024 = the RT recipe.'
@@ -378,7 +455,8 @@ function Initialize-Model {
     }
     # Last-used overrides (written by the last PLAY / PRE-HEAT) come back.
     $prev = Read-SetLines (Join-Path $Sys 'bigc-env.bat')
-    foreach ($k in $prev.Keys) { if ($script:OptByEnv.ContainsKey($k)) { $script:State[$k] = $prev[$k] } }
+    # VICTORY_UPSCALER is not read back: the 2026-12-04 launcher wrote its automatic Series X value as a plain line.
+    foreach ($k in $prev.Keys) { if ($script:OptByEnv.ContainsKey($k) -and $k -ne 'VICTORY_UPSCALER') { $script:State[$k] = $prev[$k] } }
     # A preset checkbox (not an env itself) shows as ticked when all of its members hold its values.
     foreach ($o in $Options) {
         if ($o.Type -ne 'preset') { continue }
@@ -399,7 +477,17 @@ function Get-OverrideLines {
         $lines += ('set "{0}={1}"' -f $o.Env, $v)
     }
     # Series X: the title's own upscaler gives frame gen nothing to hook, so AMD FSR is picked unless the row says otherwise.
-    if ($script:Console -eq 'series-x' -and [string]$script:State['VICTORY_UPSCALER'] -eq '') { $lines += 'set "VICTORY_UPSCALER=7"' }
+    # AMD FSR on Series X draws at the full output size, and the Series X output is 4K unless set: native 4K crashed
+    # 3 s in (2026-12-04, title+0x2219650). So automatic means 1080p when no size is picked, and the title's own upscaler at 4K.
+    # Written as `if ... set` lines: Read-SetLines skips those, so the next launch does not read them back as the player's own choice.
+    if ($script:Console -eq 'series-x' -and [string]$script:State['VICTORY_UPSCALER'] -eq '') {
+        $out = [string]$script:State['VICTORY_OUTPUT']
+        if ($out -eq '') { $lines += 'if "%XEN_BIGC%"=="1" set "VICTORY_OUTPUT=1920x1080"'; $lines += 'if "%XEN_BIGC%"=="1" set "VICTORY_UPSCALER=7"' }
+        elseif ($out -ne '3840x2160') { $lines += 'if "%XEN_BIGC%"=="1" set "VICTORY_UPSCALER=7"' }
+    }
+    elseif ($script:Console -eq 'series-x' -and [string]$script:State['VICTORY_UPSCALER'] -eq '7' -and [string]$script:State['VICTORY_OUTPUT'] -eq '') {
+        $lines += 'if "%XEN_BIGC%"=="1" set "VICTORY_OUTPUT=1920x1080"'
+    }
     return $lines
 }
 
@@ -688,6 +776,7 @@ if ($DryRun) {
 #  GUI
 # ---------------------------------------------------------------------------
 if ([Threading.Thread]::CurrentThread.ApartmentState -ne 'STA') {
+    if ($SelfTest -or $Snapshot -ne '') { throw 'Run -SelfTest / -Snapshot with powershell -STA (they never relaunch the real window).' }
     Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-STA', '-File', ('"{0}"' -f $MyInvocation.MyCommand.Path)
     exit 0
 }
@@ -699,207 +788,813 @@ if (-not (Test-Path -LiteralPath $Sys)) {
 }
 New-Item -ItemType Directory -Force -Path $ProfileDir | Out-Null
 
+# Self-test and snapshots never write ui-mode.txt (they only look).
+$script:NoPersist = ($SelfTest -or $Snapshot -ne '')
+$FluxerUrl = 'https://fluxer.gg/GvltmZvo'
+
+# ---------------------------------------------------------------------------
+#  Header art: vector palms and skyline (path data made here, dropped into the XAML below)
+# ---------------------------------------------------------------------------
+function Format-Pt([double]$x, [double]$y) { return ('{0},{1}' -f $x.ToString('0.#', $Inv), $y.ToString('0.#', $Inv)) }
+
+function New-PalmData([double]$bx, [double]$by, [double]$cx, [double]$cy, [double]$bend, [object[]]$fronds) {
+    $sb = New-Object Text.StringBuilder
+    $qx = ($bx + $cx) / 2 + $bend; $qy = ($by + $cy) / 2
+    [void]$sb.Append(('M {0} Q {1} {2} L {3} Q {4} {5} Z ' -f (Format-Pt ($bx - 6) $by), (Format-Pt ($qx - 4) $qy), (Format-Pt ($cx - 2.5) $cy), (Format-Pt ($cx + 2.5) $cy), (Format-Pt ($qx + 4) $qy), (Format-Pt ($bx + 6) $by)))
+    foreach ($fr in $fronds) {
+        $a = [double]$fr[0] * [math]::PI / 180; $len = [double]$fr[1]; $droop = [double]$fr[2]
+        $dx = [math]::Cos($a); $dy = [math]::Sin($a)
+        $tx = $cx + $dx * $len; $ty = $cy + $dy * $len + $droop
+        $kx = $cx + $dx * $len * 0.55; $ky = $cy + $dy * $len * 0.55 - $droop * 0.45
+        $left = @(); $right = @()
+        for ($i = 0; $i -le 12; $i++) {
+            $t = $i / 12.0
+            $px = (1 - $t) * (1 - $t) * $cx + 2 * (1 - $t) * $t * $kx + $t * $t * $tx
+            $py = (1 - $t) * (1 - $t) * $cy + 2 * (1 - $t) * $t * $ky + $t * $t * $ty
+            $ddx = 2 * (1 - $t) * ($kx - $cx) + 2 * $t * ($tx - $kx); $ddy = 2 * (1 - $t) * ($ky - $cy) + 2 * $t * ($ty - $ky)
+            $dl = [math]::Sqrt($ddx * $ddx + $ddy * $ddy); if ($dl -lt 1e-6) { $dl = 1 }
+            $ux = $ddx / $dl; $uy = $ddy / $dl; $nx = -$uy; $ny = $ux
+            $w = 1.6 * (1 - $t) + 0.3
+            $left += (Format-Pt ($px + $nx * $w) ($py + $ny * $w)); $right = @((Format-Pt ($px - $nx * $w) ($py - $ny * $w))) + $right
+            if ($i -ge 1 -and $i -le 11) {
+                $L = $len * (0.30 - 0.17 * $t); $wb = $len * 0.03 * (1 - 0.5 * $t)
+                foreach ($side in @(-1, 1)) {
+                    $lx = $px + $nx * $side * $L * 0.8 + $ux * $L * 0.5; $ly = $py + $ny * $side * $L * 0.8 + $uy * $L * 0.5 + $L * 0.45
+                    [void]$sb.Append(('M {0} L {1} L {2} Z ' -f (Format-Pt ($px - $ux * $wb) ($py - $uy * $wb)), (Format-Pt $lx $ly), (Format-Pt ($px + $ux * $wb) ($py + $uy * $wb))))
+                }
+            }
+        }
+        [void]$sb.Append('M ' + (($left + $right) -join ' L ') + ' Z ')
+    }
+    foreach ($o in @(@(-4, 4), @(3, 5), @(0, 8))) {
+        $ox = $cx + $o[0]; $oy = $cy + $o[1]
+        [void]$sb.Append(('M {0} a 3.2,3.2 0 1 0 6.4,0 a 3.2,3.2 0 1 0 -6.4,0 Z ' -f (Format-Pt ($ox - 3.2) $oy)))
+    }
+    return 'F1 ' + $sb.ToString().Trim()
+}
+
+function New-CityData([object[]]$blocks, [double]$horizon) {
+    $parts = @()
+    foreach ($b in $blocks) {
+        $x = [double]$b[0]; $w = [double]$b[1]; $h = [double]$b[2]
+        $parts += ('M {0} V {1} H {2} V {3} Z' -f (Format-Pt $x $horizon), ($horizon - $h).ToString('0.#', $Inv), ($x + $w).ToString('0.#', $Inv), $horizon.ToString('0.#', $Inv))
+        if ($b.Count -gt 3) { $parts += ('M {0} V {1} H {2} V {3} Z' -f (Format-Pt ($x + $w / 2 - 1) ($horizon - $h)), ($horizon - $h - [double]$b[3]).ToString('0.#', $Inv), ($x + $w / 2 + 1).ToString('0.#', $Inv), ($horizon - $h).ToString('0.#', $Inv)) }
+    }
+    return ($parts -join ' ')
+}
+
+function New-CityLights([object[]]$blocks, [double]$horizon) {
+    $rnd = New-Object Random 7
+    $parts = @()
+    foreach ($b in $blocks) {
+        $x = [double]$b[0]; $w = [double]$b[1]; $h = [double]$b[2]
+        for ($yy = $horizon - $h + 6; $yy -lt $horizon - 4; $yy += 6) {
+            for ($xx = $x + 3; $xx -lt $x + $w - 3; $xx += 5) {
+                if ($rnd.NextDouble() -lt 0.22) { $parts += ('M {0} h 2 v 2.5 h -2 Z' -f (Format-Pt $xx $yy)) }
+            }
+        }
+    }
+    return ($parts -join ' ')
+}
+
+$Horizon = 170
+$CityFar  = @(@(220, 18, 34), @(240, 14, 52), @(328, 22, 30), @(470, 18, 44), @(556, 18, 66), @(620, 24, 50), @(664, 16, 74), @(688, 12, 40))
+$CityNear = @(@(262, 14, 40), @(278, 12, 58), @(292, 18, 70), @(312, 10, 46), @(324, 16, 54), @(372, 14, 24), @(388, 10, 16), @(440, 12, 20), @(456, 16, 28),
+              @(488, 12, 60), @(502, 20, 112, 14), @(524, 14, 82), @(540, 24, 132, 12), @(566, 10, 70), @(578, 18, 96), @(598, 12, 58),
+              @(612, 26, 120, 10), @(640, 14, 84), @(656, 20, 66), @(678, 12, 50), @(692, 8, 40))
+$PalmL = New-PalmData 40 200 118 38 -30 @(@(-170, 118, 44), @(-142, 96, 28), @(-110, 72, 14), @(-72, 78, 18), @(-38, 108, 32), @(-6, 118, 50), @(26, 92, 52), @(152, 92, 50), @(180, 106, 56))
+$PalmR = New-PalmData 712 200 640 46 26 @(@(-178, 116, 46), @(-148, 94, 28), @(-114, 74, 14), @(-76, 80, 20), @(-40, 104, 32), @(-8, 112, 48), @(28, 86, 50), @(150, 92, 52))
+
 $Xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Big C's Build" Width="1040" Height="760" MinWidth="900" MinHeight="620"
-        WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" FontSize="13" Foreground="#F2F2F2">
-  <Window.Background>
-    <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
-      <GradientStop Color="#0E0527" Offset="0"/>
-      <GradientStop Color="#2A0A4E" Offset="0.45"/>
-      <GradientStop Color="#7A1B5C" Offset="0.85"/>
-      <GradientStop Color="#FF6A3D" Offset="1"/>
-    </LinearGradientBrush>
-  </Window.Background>
+        Title="Big C's Build" Width="1120" Height="825" MinWidth="730" MinHeight="540"
+        WindowStyle="None" ResizeMode="CanResize" Background="#0D0B1E"
+        WindowStartupLocation="CenterScreen" FontFamily="Segoe UI" FontSize="13" Foreground="#EEE9FF">
+  <WindowChrome.WindowChrome>
+    <WindowChrome CaptionHeight="46" ResizeBorderThickness="6" GlassFrameThickness="0" CornerRadius="0" UseAeroCaptionButtons="False"/>
+  </WindowChrome.WindowChrome>
   <Window.Resources>
-    <SolidColorBrush x:Key="Pink" Color="#FF2E88"/>
-    <SolidColorBrush x:Key="Teal" Color="#00E5D4"/>
-    <SolidColorBrush x:Key="Card" Color="#B80B0418"/>
-    <Style x:Key="Neon" TargetType="Button">
-      <Setter Property="FontFamily" Value="Segoe UI Black"/>
-      <Setter Property="FontSize" Value="20"/>
-      <Setter Property="Foreground" Value="White"/>
-      <Setter Property="Background" Value="#FF2E88"/>
-      <Setter Property="Padding" Value="22,8"/>
-      <Setter Property="Cursor" Value="Hand"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="Button">
-            <Grid x:Name="Root" RenderTransformOrigin="0.5,0.5">
-              <Grid.RenderTransform><TransformGroup><ScaleTransform ScaleX="1" ScaleY="1"/><TranslateTransform Y="0"/></TransformGroup></Grid.RenderTransform>
-              <Border x:Name="Glow" CornerRadius="12" Background="{TemplateBinding Background}">
-                <Border.Effect><DropShadowEffect ShadowDepth="0" BlurRadius="16" Opacity="0.4" Color="{Binding Background.Color, RelativeSource={RelativeSource TemplatedParent}}"/></Border.Effect>
-              </Border>
-              <Border CornerRadius="12">
-                <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#38FFFFFF" Offset="0"/><GradientStop Color="#06FFFFFF" Offset="0.5"/><GradientStop Color="#30000000" Offset="1"/></LinearGradientBrush></Border.Background>
-              </Border>
-              <Border CornerRadius="12" BorderThickness="1">
-                <Border.BorderBrush><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#AAFFFFFF" Offset="0"/><GradientStop Color="#10FFFFFF" Offset="1"/></LinearGradientBrush></Border.BorderBrush>
-              </Border>
-              <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center"/>
-            </Grid>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Trigger.EnterActions><BeginStoryboard><Storyboard>
-                  <DoubleAnimation Storyboard.TargetName="Root" Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[1].(TranslateTransform.Y)" To="-2" Duration="0:0:0.15"/>
-                  <DoubleAnimation Storyboard.TargetName="Glow" Storyboard.TargetProperty="(UIElement.Effect).(DropShadowEffect.BlurRadius)" To="32" Duration="0:0:0.15"/>
-                  <DoubleAnimation Storyboard.TargetName="Glow" Storyboard.TargetProperty="(UIElement.Effect).(DropShadowEffect.Opacity)" To="0.9" Duration="0:0:0.15"/>
-                </Storyboard></BeginStoryboard></Trigger.EnterActions>
-                <Trigger.ExitActions><BeginStoryboard><Storyboard>
-                  <DoubleAnimation Storyboard.TargetName="Root" Storyboard.TargetProperty="(UIElement.RenderTransform).(TransformGroup.Children)[1].(TranslateTransform.Y)" To="0" Duration="0:0:0.2"/>
-                  <DoubleAnimation Storyboard.TargetName="Glow" Storyboard.TargetProperty="(UIElement.Effect).(DropShadowEffect.BlurRadius)" To="16" Duration="0:0:0.2"/>
-                  <DoubleAnimation Storyboard.TargetName="Glow" Storyboard.TargetProperty="(UIElement.Effect).(DropShadowEffect.Opacity)" To="0.4" Duration="0:0:0.2"/>
-                </Storyboard></BeginStoryboard></Trigger.ExitActions>
-              </Trigger>
-              <Trigger Property="IsPressed" Value="True">
-                <Setter TargetName="Root" Property="RenderTransform"><Setter.Value><TransformGroup><ScaleTransform ScaleX="0.97" ScaleY="0.97"/><TranslateTransform Y="0"/></TransformGroup></Setter.Value></Setter>
-              </Trigger>
-              <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Root" Property="Opacity" Value="0.35"/></Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
+    <FontFamily x:Key="Icons">Segoe Fluent Icons, Segoe MDL2 Assets</FontFamily>
+    <LinearGradientBrush x:Key="HotGrad" StartPoint="0,0" EndPoint="1,0.4">
+      <GradientStop Color="#FF2BD6" Offset="0"/><GradientStop Color="#C42BE8" Offset="0.55"/><GradientStop Color="#8A3BFF" Offset="1"/>
+    </LinearGradientBrush>
+    <LinearGradientBrush x:Key="ToggleOn" StartPoint="0,0" EndPoint="1,0">
+      <GradientStop Color="#6A3BFF" Offset="0"/><GradientStop Color="#A63DFF" Offset="1"/>
+    </LinearGradientBrush>
+
+    <!-- tooltips -->
+    <Style TargetType="ToolTip">
+      <Setter Property="MaxWidth" Value="480"/><Setter Property="Background" Value="#1A1433"/><Setter Property="Foreground" Value="#EEE9FF"/>
+      <Setter Property="BorderBrush" Value="#A63DFF"/><Setter Property="Padding" Value="10,8"/>
+      <Setter Property="ContentTemplate"><Setter.Value><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" MaxWidth="460"/></DataTemplate></Setter.Value></Setter>
     </Style>
-    <Style x:Key="Small" TargetType="Button" BasedOn="{StaticResource Neon}">
-      <Setter Property="FontFamily" Value="Segoe UI"/>
-      <Setter Property="FontWeight" Value="Bold"/>
-      <Setter Property="FontSize" Value="12"/>
-      <Setter Property="Padding" Value="10,4"/>
-      <Setter Property="Background" Value="#00E5D4"/>
-      <Setter Property="Foreground" Value="#0E0527"/>
+
+    <!-- slim scrollbars -->
+    <Style TargetType="ScrollBar">
+      <Setter Property="Width" Value="7"/><Setter Property="MinWidth" Value="7"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="ScrollBar">
+          <Border CornerRadius="4" Background="#12FFFFFF">
+            <Track x:Name="PART_Track" IsDirectionReversed="True">
+              <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border CornerRadius="4" Background="#6F58C9"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+            </Track>
+          </Border>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+      <Style.Triggers>
+        <Trigger Property="Orientation" Value="Horizontal">
+          <Setter Property="Width" Value="Auto"/><Setter Property="MinWidth" Value="0"/><Setter Property="Height" Value="7"/><Setter Property="MinHeight" Value="7"/>
+          <Setter Property="Template"><Setter.Value>
+            <ControlTemplate TargetType="ScrollBar">
+              <Border CornerRadius="4" Background="#12FFFFFF">
+                <Track x:Name="PART_Track" IsDirectionReversed="False">
+                  <Track.Thumb><Thumb><Thumb.Template><ControlTemplate TargetType="Thumb"><Border CornerRadius="4" Background="#6F58C9"/></ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+                </Track>
+              </Border>
+            </ControlTemplate>
+          </Setter.Value></Setter>
+        </Trigger>
+      </Style.Triggers>
+    </Style>
+
+    <!-- dropdowns -->
+    <Style TargetType="ComboBoxItem">
+      <Setter Property="Foreground" Value="#E8E2FF"/><Setter Property="FontSize" Value="14"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="ComboBoxItem">
+          <Border x:Name="Bd" CornerRadius="6" Padding="12,7" Margin="4,1" Background="Transparent">
+            <ContentPresenter/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsSelected" Value="True"><Setter Property="Foreground" Value="#FF7BEA"/></Trigger>
+            <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="Bd" Property="Background" Value="#3A2A70"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style TargetType="ComboBox">
+      <Setter Property="Foreground" Value="#F4F0FF"/><Setter Property="Background" Value="#1C1638"/><Setter Property="BorderBrush" Value="#3A3166"/>
+      <Setter Property="FontSize" Value="14"/><Setter Property="Height" Value="38"/><Setter Property="MaxDropDownHeight" Value="360"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="ComboBox">
+          <Grid>
+            <ToggleButton Focusable="False" ClickMode="Press" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                          IsChecked="{Binding IsDropDownOpen, Mode=TwoWay, RelativeSource={RelativeSource TemplatedParent}}">
+              <ToggleButton.Template>
+                <ControlTemplate TargetType="ToggleButton">
+                  <Border x:Name="Bd" CornerRadius="9" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1">
+                    <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE70D;" FontSize="12" Foreground="#D9D2F5" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,14,0"/>
+                  </Border>
+                  <ControlTemplate.Triggers>
+                    <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#8A6CFF"/></Trigger>
+                    <Trigger Property="IsChecked" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#A63DFF"/></Trigger>
+                  </ControlTemplate.Triggers>
+                </ControlTemplate>
+              </ToggleButton.Template>
+            </ToggleButton>
+            <ContentPresenter IsHitTestVisible="False" Content="{TemplateBinding SelectionBoxItem}" Margin="16,0,38,0" VerticalAlignment="Center" HorizontalAlignment="Left">
+              <ContentPresenter.ContentTemplate><DataTemplate><TextBlock Text="{Binding}" TextTrimming="CharacterEllipsis"/></DataTemplate></ContentPresenter.ContentTemplate>
+            </ContentPresenter>
+            <Popup IsOpen="{TemplateBinding IsDropDownOpen}" Placement="Bottom" AllowsTransparency="True" Focusable="False" PopupAnimation="Fade">
+              <Border MinWidth="{Binding ActualWidth, RelativeSource={RelativeSource TemplatedParent}}" MaxHeight="{TemplateBinding MaxDropDownHeight}"
+                      Background="#1A1433" BorderBrush="#4A3C80" BorderThickness="1" CornerRadius="9" Margin="0,4,0,0" Padding="0,4">
+                <ScrollViewer><ItemsPresenter/></ScrollViewer>
+              </Border>
+            </Popup>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+
+    <!-- text boxes -->
+    <Style TargetType="TextBox">
+      <Setter Property="Background" Value="#1C1638"/><Setter Property="Foreground" Value="#F4F0FF"/><Setter Property="BorderBrush" Value="#3A3166"/>
+      <Setter Property="BorderThickness" Value="1"/><Setter Property="Padding" Value="10,0"/><Setter Property="FontSize" Value="14"/>
+      <Setter Property="VerticalContentAlignment" Value="Center"/><Setter Property="CaretBrush" Value="#FF7BEA"/><Setter Property="SelectionBrush" Value="#A63DFF"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="TextBox">
+          <Border x:Name="Bd" CornerRadius="9" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}">
+            <ScrollViewer x:Name="PART_ContentHost" Margin="{TemplateBinding Padding}" VerticalAlignment="{TemplateBinding VerticalContentAlignment}"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#8A6CFF"/></Trigger>
+            <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#A63DFF"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+
+    <!-- sliders -->
+    <Style x:Key="SlFill" TargetType="RepeatButton">
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RepeatButton">
+        <Border Height="6" CornerRadius="3"><Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#6A3BFF" Offset="0"/><GradientStop Color="#E23DDF" Offset="1"/></LinearGradientBrush></Border.Background></Border>
+      </ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="SlRest" TargetType="RepeatButton">
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template"><Setter.Value><ControlTemplate TargetType="RepeatButton"><Border Height="6" Background="Transparent"/></ControlTemplate></Setter.Value></Setter>
+    </Style>
+    <Style TargetType="Slider">
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="Slider">
+          <Grid Height="26" Background="Transparent">
+            <Border Height="6" CornerRadius="3" Background="#2A2448" VerticalAlignment="Center"/>
+            <Track x:Name="PART_Track">
+              <Track.DecreaseRepeatButton><RepeatButton Style="{StaticResource SlFill}" Command="Slider.DecreaseLarge"/></Track.DecreaseRepeatButton>
+              <Track.IncreaseRepeatButton><RepeatButton Style="{StaticResource SlRest}" Command="Slider.IncreaseLarge"/></Track.IncreaseRepeatButton>
+              <Track.Thumb><Thumb Width="18" Height="18"><Thumb.Template><ControlTemplate TargetType="Thumb">
+                <Ellipse Fill="#F1ECFF" Stroke="#A63DFF" StrokeThickness="2"/>
+              </ControlTemplate></Thumb.Template></Thumb></Track.Thumb>
+            </Track>
+          </Grid>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+
+    <!-- on/off pill switch (every option checkbox) -->
+    <Style TargetType="CheckBox">
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="VerticalAlignment" Value="Center"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="CheckBox">
+          <StackPanel Orientation="Horizontal" Background="Transparent">
+            <Grid Width="54" Height="30">
+              <Border x:Name="Track" CornerRadius="15" Background="#2A2448" BorderBrush="#4A3F75" BorderThickness="1"/>
+              <Ellipse x:Name="Knob" Width="22" Height="22" Margin="4,0" HorizontalAlignment="Left" Fill="#9C93C0"/>
+            </Grid>
+            <TextBlock x:Name="Lbl" Text="Off" Margin="12,0,0,0" VerticalAlignment="Center" FontSize="14" Foreground="#A49CC0" MinWidth="28"/>
+          </StackPanel>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Track" Property="BorderBrush" Value="#8A6CFF"/></Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="Track" Property="Background" Value="{StaticResource ToggleOn}"/>
+              <Setter TargetName="Track" Property="BorderBrush" Value="#9A6BFF"/>
+              <Setter TargetName="Track" Property="Effect"><Setter.Value><DropShadowEffect Color="#8A3BFF" BlurRadius="12" ShadowDepth="0" Opacity="0.55"/></Setter.Value></Setter>
+              <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right"/>
+              <Setter TargetName="Knob" Property="Fill" Value="#F1ECFF"/>
+              <Setter TargetName="Lbl" Property="Text" Value="On"/>
+              <Setter TargetName="Lbl" Property="Foreground" Value="#F4F0FF"/>
+            </Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <!-- small switch that shows its own text (second pass) -->
+    <Style x:Key="CheckText" TargetType="CheckBox">
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="VerticalAlignment" Value="Center"/><Setter Property="Foreground" Value="#A49CC0"/><Setter Property="FontSize" Value="12"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="CheckBox">
+          <StackPanel Orientation="Horizontal" Background="Transparent">
+            <Grid Width="32" Height="18">
+              <Border x:Name="Track" CornerRadius="9" Background="#2A2448" BorderBrush="#4A3F75" BorderThickness="1"/>
+              <Ellipse x:Name="Knob" Width="12" Height="12" Margin="3,0" HorizontalAlignment="Left" Fill="#9C93C0"/>
+            </Grid>
+            <ContentPresenter Margin="7,0,0,0" VerticalAlignment="Center"/>
+          </StackPanel>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter TargetName="Track" Property="Background" Value="{StaticResource ToggleOn}"/>
+              <Setter TargetName="Knob" Property="HorizontalAlignment" Value="Right"/>
+              <Setter TargetName="Knob" Property="Fill" Value="#F1ECFF"/>
+              <Setter Property="Foreground" Value="#F4F0FF"/>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+
+    <!-- tabs -->
+    <Style TargetType="TabControl">
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="TabControl">
+          <Grid>
+            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+            <Border BorderBrush="#2A2350" BorderThickness="0,0,0,1" Margin="14,6,14,0">
+              <StackPanel Orientation="Horizontal" IsItemsHost="True"/>
+            </Border>
+            <Border Grid.Row="1" Margin="14,12,14,14" CornerRadius="12" Background="#5C090616" BorderBrush="#2A2350" BorderThickness="1">
+              <Grid>
+                <Grid.RowDefinitions><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+                <ContentPresenter x:Name="PART_SelectedContentHost" ContentSource="SelectedContent" Margin="10,4,6,0"/>
+                <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="26,6,0,12">
+                  <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE946;" FontSize="16" Foreground="#8F86B0" VerticalAlignment="Center"/>
+                  <TextBlock Text="These settings are for advanced users. Adjust at your own risk." Foreground="#8F86B0" FontSize="13" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+              </Grid>
+            </Border>
+          </Grid>
+        </ControlTemplate>
+      </Setter.Value></Setter>
     </Style>
     <Style TargetType="TabItem">
-      <Setter Property="Foreground" Value="#00E5D4"/>
-      <Setter Property="FontFamily" Value="Segoe UI Black"/>
-      <Setter Property="FontSize" Value="16"/>
-      <Setter Property="Template">
-        <Setter.Value>
-          <ControlTemplate TargetType="TabItem">
-            <Border x:Name="Bd" Background="Transparent" BorderBrush="Transparent" BorderThickness="0,0,0,3" Padding="14,6" Margin="0,0,4,0">
-              <ContentPresenter ContentSource="Header" VerticalAlignment="Center"/>
-            </Border>
-            <ControlTemplate.Triggers>
-              <Trigger Property="IsSelected" Value="True">
-                <Setter TargetName="Bd" Property="BorderBrush" Value="#FF2E88"/>
-                <Setter Property="Foreground" Value="#FF2E88"/>
-              </Trigger>
-              <Trigger Property="IsMouseOver" Value="True">
-                <Setter TargetName="Bd" Property="Background" Value="#22FFFFFF"/>
-              </Trigger>
-            </ControlTemplate.Triggers>
-          </ControlTemplate>
-        </Setter.Value>
-      </Setter>
+      <Setter Property="Foreground" Value="#D6D0EE"/><Setter Property="FontSize" Value="14.5"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="TabItem">
+          <Grid Background="Transparent">
+            <Border x:Name="Hover" CornerRadius="8,8,0,0" Background="Transparent"/>
+            <ContentPresenter ContentSource="Header" Margin="14,13,14,13" VerticalAlignment="Center"/>
+            <Border x:Name="Line" Height="3" CornerRadius="2" VerticalAlignment="Bottom" Margin="6,0,6,-1" Background="Transparent"/>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Hover" Property="Background" Value="#14FFFFFF"/></Trigger>
+            <Trigger Property="IsSelected" Value="True">
+              <Setter Property="Foreground" Value="#FF4FDF"/>
+              <Setter TargetName="Line" Property="Background" Value="{StaticResource HotGrad}"/>
+              <Setter TargetName="Line" Property="Effect"><Setter.Value><DropShadowEffect Color="#FF2BD6" BlurRadius="10" ShadowDepth="0" Opacity="0.8"/></Setter.Value></Setter>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
     </Style>
-    <Style TargetType="CheckBox"><Setter Property="Foreground" Value="#F2F2F2"/><Setter Property="VerticalAlignment" Value="Center"/></Style>
-    <Style TargetType="ToolTip"><Setter Property="MaxWidth" Value="480"/><Setter Property="Background" Value="#0E0527"/><Setter Property="Foreground" Value="#F2F2F2"/><Setter Property="BorderBrush" Value="#00E5D4"/>
-      <Setter Property="ContentTemplate"><Setter.Value><DataTemplate><TextBlock Text="{Binding}" TextWrapping="Wrap" MaxWidth="460"/></DataTemplate></Setter.Value></Setter></Style>
+
+    <!-- buttons -->
+    <Style x:Key="CardBtn" TargetType="Button">
+      <Setter Property="Background" Value="#1A1536"/><Setter Property="BorderBrush" Value="#342C62"/><Setter Property="BorderThickness" Value="1"/>
+      <Setter Property="Foreground" Value="#EEE9FF"/><Setter Property="FontSize" Value="15"/><Setter Property="FontWeight" Value="SemiBold"/>
+      <Setter Property="Padding" Value="20,0"/><Setter Property="Height" Value="60"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="Bd" CornerRadius="16" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" Padding="{TemplateBinding Padding}">
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="BorderBrush" Value="#8A6CFF"/><Setter TargetName="Bd" Property="Background" Value="#241C4A"/></Trigger>
+            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Bd" Property="Background" Value="#30255E"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Bd" Property="Opacity" Value="0.4"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style x:Key="InnerBtn" TargetType="Button" BasedOn="{StaticResource CardBtn}">
+      <Setter Property="Background" Value="#2A2150"/><Setter Property="Height" Value="40"/><Setter Property="Padding" Value="16,0"/>
+    </Style>
+    <Style x:Key="OutlineBtn" TargetType="Button" BasedOn="{StaticResource CardBtn}">
+      <Setter Property="Background" Value="#1D0F36"/><Setter Property="BorderBrush" Value="#E63FE0"/><Setter Property="BorderThickness" Value="2"/><Setter Property="Foreground" Value="#FF8CF0"/>
+      <Setter Property="Effect"><Setter.Value><DropShadowEffect Color="#E63FE0" BlurRadius="16" ShadowDepth="0" Opacity="0.35"/></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="PreheatBtn" TargetType="Button" BasedOn="{StaticResource CardBtn}">
+      <Setter Property="Height" Value="86"/><Setter Property="FontSize" Value="17"/><Setter Property="FontWeight" Value="Bold"/><Setter Property="BorderBrush" Value="#6F5CE0"/><Setter Property="Padding" Value="10,0"/>
+      <Setter Property="Background"><Setter.Value><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#2E2366" Offset="0"/><GradientStop Color="#221A4E" Offset="1"/></LinearGradientBrush></Setter.Value></Setter>
+      <Setter Property="Effect"><Setter.Value><DropShadowEffect Color="#7B5CFF" BlurRadius="18" ShadowDepth="0" Opacity="0.45"/></Setter.Value></Setter>
+    </Style>
+    <Style x:Key="GlowBtn" TargetType="Button">
+      <Setter Property="Foreground" Value="White"/><Setter Property="Cursor" Value="Hand"/><Setter Property="Background" Value="{StaticResource HotGrad}"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Grid x:Name="Root">
+            <Border x:Name="Glow" CornerRadius="16" Background="{TemplateBinding Background}">
+              <Border.Effect><DropShadowEffect Color="#FF2BD6" BlurRadius="22" ShadowDepth="0" Opacity="0.55"/></Border.Effect>
+            </Border>
+            <Border CornerRadius="16">
+              <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#40FFFFFF" Offset="0"/><GradientStop Color="#08FFFFFF" Offset="0.5"/><GradientStop Color="#22000000" Offset="1"/></LinearGradientBrush></Border.Background>
+            </Border>
+            <Border CornerRadius="16" BorderThickness="1">
+              <Border.BorderBrush><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#AAFFFFFF" Offset="0"/><GradientStop Color="#10FFFFFF" Offset="1"/></LinearGradientBrush></Border.BorderBrush>
+            </Border>
+            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+          </Grid>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True">
+              <Setter TargetName="Glow" Property="Effect"><Setter.Value><DropShadowEffect Color="#FF2BD6" BlurRadius="36" ShadowDepth="0" Opacity="0.9"/></Setter.Value></Setter>
+            </Trigger>
+            <Trigger Property="IsPressed" Value="True"><Setter TargetName="Root" Property="Opacity" Value="0.85"/></Trigger>
+            <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Root" Property="Opacity" Value="0.35"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style x:Key="CapBtn" TargetType="Button">
+      <Setter Property="Width" Value="48"/><Setter Property="Height" Value="38"/><Setter Property="Foreground" Value="#D6D0EE"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="FontFamily" Value="{StaticResource Icons}"/><Setter Property="FontSize" Value="12"/><Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="Bd" Background="Transparent" CornerRadius="6"><ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/></Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#22FFFFFF"/></Trigger>
+            <MultiTrigger>
+              <MultiTrigger.Conditions><Condition Property="IsMouseOver" Value="True"/><Condition Property="Tag" Value="close"/></MultiTrigger.Conditions>
+              <Setter TargetName="Bd" Property="Background" Value="#E81123"/>
+            </MultiTrigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style x:Key="NavBtn" TargetType="RadioButton">
+      <Setter Property="Foreground" Value="#D8D2F0"/><Setter Property="FontSize" Value="15"/><Setter Property="Cursor" Value="Hand"/><Setter Property="GroupName" Value="Nav"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="RadioButton">
+          <Border x:Name="Bd" CornerRadius="14" Height="64" Margin="0,3" Padding="18,0" Background="Transparent" BorderThickness="1" BorderBrush="Transparent">
+            <ContentPresenter VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#16FFFFFF"/></Trigger>
+            <Trigger Property="IsChecked" Value="True">
+              <Setter Property="Foreground" Value="White"/><Setter Property="FontWeight" Value="SemiBold"/>
+              <Setter TargetName="Bd" Property="BorderBrush" Value="#55FF7BEA"/>
+              <Setter TargetName="Bd" Property="Background"><Setter.Value>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#B42BD8" Offset="0"/><GradientStop Color="#6A2AAE" Offset="0.55"/><GradientStop Color="#3A2470" Offset="1"/></LinearGradientBrush>
+              </Setter.Value></Setter>
+              <Setter TargetName="Bd" Property="Effect"><Setter.Value><DropShadowEffect Color="#C42BE8" BlurRadius="20" ShadowDepth="0" Opacity="0.45"/></Setter.Value></Setter>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style x:Key="LinkNavBtn" TargetType="Button">
+      <Setter Property="Foreground" Value="#FF8CF0"/><Setter Property="FontSize" Value="15"/><Setter Property="FontWeight" Value="SemiBold"/><Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border x:Name="Bd" CornerRadius="14" Height="56" Margin="0,3" Padding="20,0" Background="#1D0F36" BorderThickness="1.5" BorderBrush="#E63FE0">
+            <Border.Effect><DropShadowEffect Color="#E63FE0" BlurRadius="14" ShadowDepth="0" Opacity="0.3"/></Border.Effect>
+            <ContentPresenter VerticalAlignment="Center"/>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Bd" Property="Background" Value="#2E1550"/></Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style x:Key="ModePill" TargetType="Button">
+      <Setter Property="Cursor" Value="Hand"/><Setter Property="WindowChrome.IsHitTestVisibleInChrome" Value="True"/>
+      <Setter Property="Template"><Setter.Value>
+        <ControlTemplate TargetType="Button">
+          <Border CornerRadius="17" Background="#1A1536" BorderBrush="#3A3070" BorderThickness="1" Padding="3">
+            <StackPanel Orientation="Horizontal">
+              <Border x:Name="SegS" CornerRadius="14" Padding="16,6"><TextBlock x:Name="TxS" Text="SIMPLE" FontWeight="Bold" FontSize="12.5" Foreground="#A49CC0"/></Border>
+              <Border x:Name="SegA" CornerRadius="14" Padding="16,6"><TextBlock x:Name="TxA" Text="ADVANCED" FontWeight="Bold" FontSize="12.5" Foreground="#A49CC0"/></Border>
+            </StackPanel>
+          </Border>
+          <ControlTemplate.Triggers>
+            <Trigger Property="Tag" Value="simple">
+              <Setter TargetName="SegS" Property="Background" Value="{StaticResource HotGrad}"/><Setter TargetName="TxS" Property="Foreground" Value="White"/>
+              <Setter TargetName="SegS" Property="Effect"><Setter.Value><DropShadowEffect Color="#FF2BD6" BlurRadius="12" ShadowDepth="0" Opacity="0.6"/></Setter.Value></Setter>
+            </Trigger>
+            <Trigger Property="Tag" Value="advanced">
+              <Setter TargetName="SegA" Property="Background" Value="{StaticResource HotGrad}"/><Setter TargetName="TxA" Property="Foreground" Value="White"/>
+              <Setter TargetName="SegA" Property="Effect"><Setter.Value><DropShadowEffect Color="#FF2BD6" BlurRadius="12" ShadowDepth="0" Opacity="0.6"/></Setter.Value></Setter>
+            </Trigger>
+          </ControlTemplate.Triggers>
+        </ControlTemplate>
+      </Setter.Value></Setter>
+    </Style>
+    <Style x:Key="Card" TargetType="Border">
+      <Setter Property="Background" Value="#E0130F2B"/><Setter Property="BorderBrush" Value="#2E2756"/><Setter Property="BorderThickness" Value="1"/><Setter Property="CornerRadius" Value="16"/>
+    </Style>
+    <Style x:Key="H1" TargetType="TextBlock">
+      <Setter Property="FontFamily" Value="Segoe UI Black"/><Setter Property="FontStyle" Value="Italic"/><Setter Property="FontSize" Value="26"/><Setter Property="Foreground" Value="White"/>
+    </Style>
+    <Style x:Key="H2" TargetType="TextBlock">
+      <Setter Property="FontWeight" Value="Bold"/><Setter Property="FontSize" Value="15"/><Setter Property="Foreground" Value="#FF4FDF"/><Setter Property="Margin" Value="0,22,0,8"/>
+    </Style>
+    <Style x:Key="Body" TargetType="TextBlock">
+      <Setter Property="FontSize" Value="13.5"/><Setter Property="Foreground" Value="#CFC8E8"/><Setter Property="TextWrapping" Value="Wrap"/>
+    </Style>
   </Window.Resources>
-  <Grid Margin="16">
-    <Grid.RowDefinitions>
-      <RowDefinition Height="Auto"/>
-      <RowDefinition Height="*"/>
-      <RowDefinition Height="Auto"/>
-      <RowDefinition Height="Auto"/>
-      <RowDefinition Height="Auto"/>
-    </Grid.RowDefinitions>
-    <!-- header -->
-    <Grid Grid.Row="0" Margin="0,0,0,10">
-      <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-      <StackPanel Grid.Column="0" VerticalAlignment="Center">
-        <TextBlock Text="BIG C'S BUILD" FontFamily="Segoe UI Black" FontSize="46" Foreground="#FF2E88" FontStyle="Italic">
-          <TextBlock.Effect><DropShadowEffect Color="#FF2E88" BlurRadius="28" ShadowDepth="0" Opacity="0.9"/></TextBlock.Effect>
-        </TextBlock>
-        <TextBlock Text="Xbox Series titles on PC  -  tuned launcher" FontFamily="Segoe UI Black" FontSize="16" Foreground="#00E5D4" Margin="2,-4,0,0">
-          <TextBlock.Effect><DropShadowEffect Color="#00E5D4" BlurRadius="14" ShadowDepth="0" Opacity="0.8"/></TextBlock.Effect>
-        </TextBlock>
-      </StackPanel>
-      <Canvas Grid.Column="1" Width="260" Height="92" ClipToBounds="True">
-        <Ellipse Canvas.Left="150" Canvas.Top="4" Width="84" Height="84">
-          <Ellipse.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#FFE066" Offset="0"/><GradientStop Color="#FF8C42" Offset="0.5"/><GradientStop Color="#FF2E88" Offset="1"/></LinearGradientBrush></Ellipse.Fill>
-          <Ellipse.Effect><DropShadowEffect Color="#FF8C42" BlurRadius="30" ShadowDepth="0" Opacity="0.9"/></Ellipse.Effect>
-        </Ellipse>
-        <Rectangle Canvas.Left="140" Canvas.Top="52" Width="110" Height="4" Fill="#0E0527"/>
-        <Rectangle Canvas.Left="140" Canvas.Top="62" Width="110" Height="6" Fill="#0E0527"/>
-        <Rectangle Canvas.Left="140" Canvas.Top="74" Width="110" Height="8" Fill="#0E0527"/>
-        <Path Fill="#0E0527" Data="M 60,92 C 64,62 62,42 70,22 L 74,23 C 67,44 69,64 66,92 Z M 72,22 C 85,10 102,10 112,18 C 98,16 86,20 74,26 Z M 72,22 C 80,6 92,0 106,2 C 92,6 82,12 74,24 Z M 72,22 C 58,10 44,10 36,20 C 50,16 62,20 70,26 Z M 72,22 C 64,6 52,0 40,2 C 52,6 62,12 70,24 Z M 72,22 C 84,26 94,36 98,48 C 90,38 82,30 72,26 Z M 72,22 C 60,26 50,36 46,48 C 54,38 62,30 72,26 Z"/>
-        <Path Fill="#0E0527" Data="M 10,92 C 13,70 12,56 18,42 L 21,43 C 16,58 17,72 15,92 Z M 20,42 C 30,33 42,33 50,39 C 40,37 31,40 22,45 Z M 20,42 C 10,33 0,33 -6,39 C 4,37 12,40 18,45 Z M 20,42 C 26,30 34,26 44,27 C 34,30 27,35 21,44 Z M 20,42 C 14,30 6,26 -4,27 C 6,30 13,35 19,44 Z"/>
-      </Canvas>
+
+  <Border x:Name="RootBorder" BorderBrush="#2E2654" BorderThickness="1">
+    <Border.Background>
+      <LinearGradientBrush StartPoint="0,0" EndPoint="0.3,1">
+        <GradientStop Color="#0D0B1E" Offset="0"/><GradientStop Color="#120D28" Offset="0.55"/><GradientStop Color="#1A1033" Offset="1"/>
+      </LinearGradientBrush>
+    </Border.Background>
+    <Grid>
+      <!-- soft neon glow, bottom right -->
+      <Ellipse Width="1100" Height="360" HorizontalAlignment="Right" VerticalAlignment="Bottom" Margin="0,0,-420,-190" IsHitTestVisible="False">
+        <Ellipse.Fill><RadialGradientBrush><GradientStop Color="#55B02BD6" Offset="0"/><GradientStop Color="#00B02BD6" Offset="1"/></RadialGradientBrush></Ellipse.Fill>
+      </Ellipse>
+      <Grid>
+        <Grid.RowDefinitions>
+          <RowDefinition Height="46"/>
+          <RowDefinition Height="*"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+          <RowDefinition Height="Auto"/>
+        </Grid.RowDefinitions>
+
+        <!-- title bar (drag area = WindowChrome caption) -->
+        <Grid Grid.Row="0">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <StackPanel Orientation="Horizontal" Margin="22,0,0,0" VerticalAlignment="Center">
+            <Border Width="34" Height="34" CornerRadius="9" BorderThickness="1.5" BorderBrush="#C42BE8">
+              <Border.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,1"><GradientStop Color="#2A1046" Offset="0"/><GradientStop Color="#0E0820" Offset="1"/></LinearGradientBrush></Border.Background>
+              <Border.Effect><DropShadowEffect Color="#FF2BD6" BlurRadius="12" ShadowDepth="0" Opacity="0.6"/></Border.Effect>
+              <TextBlock Text="C" FontFamily="Segoe UI Black" FontSize="24" HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,-3,0,0" Foreground="{StaticResource HotGrad}"/>
+            </Border>
+            <TextBlock Text="Big C's Build" FontSize="17" FontWeight="SemiBold" Foreground="#F4F0FF" Margin="14,0,0,0" VerticalAlignment="Center"/>
+          </StackPanel>
+          <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Top" Margin="0,4,8,0">
+            <Button x:Name="BtnMin" Style="{StaticResource CapBtn}" Content="&#xE921;" ToolTip="Minimize"/>
+            <Button x:Name="BtnMax" Style="{StaticResource CapBtn}" Content="&#xE922;" ToolTip="Maximize / restore"/>
+            <Button x:Name="BtnClose" Style="{StaticResource CapBtn}" Content="&#xE8BB;" Tag="close" ToolTip="Close"/>
+          </StackPanel>
+        </Grid>
+
+        <!-- sidebar + content -->
+        <Grid Grid.Row="1">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="176"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+          <Border Grid.Column="0" Background="#99100C24" BorderBrush="#221C40" BorderThickness="0,1,1,1" CornerRadius="0,18,18,0">
+            <StackPanel Margin="10,40,10,0">
+              <RadioButton x:Name="NavHome" Style="{StaticResource NavBtn}" IsChecked="True">
+                <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE80F;" FontSize="20" VerticalAlignment="Center"/><TextBlock Text="Home" Margin="14,0,0,0" VerticalAlignment="Center"/></StackPanel>
+              </RadioButton>
+              <RadioButton x:Name="NavSettings" Style="{StaticResource NavBtn}">
+                <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE713;" FontSize="20" VerticalAlignment="Center"/><TextBlock Text="Settings" Margin="14,0,0,0" VerticalAlignment="Center"/></StackPanel>
+              </RadioButton>
+              <RadioButton x:Name="NavAbout" Style="{StaticResource NavBtn}">
+                <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE946;" FontSize="20" VerticalAlignment="Center"/><TextBlock Text="About" Margin="14,0,0,0" VerticalAlignment="Center"/></StackPanel>
+              </RadioButton>
+              <RadioButton x:Name="NavChangelog" Style="{StaticResource NavBtn}">
+                <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE8A5;" FontSize="20" VerticalAlignment="Center"/><TextBlock Text="Changelog" Margin="14,0,0,0" VerticalAlignment="Center"/></StackPanel>
+              </RadioButton>
+              <Rectangle Height="1" Fill="#2A2350" Margin="10,16,10,14"/>
+              <Button x:Name="BtnFluxer" Style="{StaticResource LinkNavBtn}" ToolTip="Opens the Big C community on Fluxer (https://fluxer.gg/GvltmZvo) in your web browser.">
+                <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE8F2;" FontSize="19" VerticalAlignment="Center"/><TextBlock Text="Join Fluxer" Margin="12,0,0,0" VerticalAlignment="Center"/></StackPanel>
+              </Button>
+            </StackPanel>
+          </Border>
+
+          <Grid Grid.Column="1">
+            <Grid.RowDefinitions><RowDefinition Height="196"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+            <!-- header banner -->
+            <Grid Grid.Row="0" ClipToBounds="True">
+              <Canvas Width="780" Height="196" HorizontalAlignment="Right" VerticalAlignment="Top" IsHitTestVisible="False">
+                <Rectangle Width="780" Height="170">
+                  <Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                    <GradientStop Color="#1C1040" Offset="0"/><GradientStop Color="#36135E" Offset="0.3"/><GradientStop Color="#76207C" Offset="0.62"/><GradientStop Color="#C62A7E" Offset="0.86"/><GradientStop Color="#F2588A" Offset="1"/>
+                  </LinearGradientBrush></Rectangle.Fill>
+                </Rectangle>
+                <Canvas Canvas.Left="80">
+                <Ellipse Canvas.Left="150" Canvas.Top="-30" Width="560" Height="300">
+                  <Ellipse.Fill><RadialGradientBrush><GradientStop Color="#70FF3D9A" Offset="0"/><GradientStop Color="#20FF3D9A" Offset="0.5"/><GradientStop Color="#00FF3D9A" Offset="1"/></RadialGradientBrush></Ellipse.Fill>
+                </Ellipse>
+                <Ellipse Canvas.Left="296" Canvas.Top="22" Width="2" Height="2" Fill="#AAFFFFFF"/>
+                <Ellipse Canvas.Left="260" Canvas.Top="58" Width="1.5" Height="1.5" Fill="#88FFFFFF"/>
+                <Ellipse Canvas.Left="548" Canvas.Top="14" Width="2" Height="2" Fill="#99FFFFFF"/>
+                <Ellipse Canvas.Left="612" Canvas.Top="40" Width="1.5" Height="1.5" Fill="#77FFFFFF"/>
+                <Ellipse Canvas.Left="210" Canvas.Top="30" Width="1.5" Height="1.5" Fill="#66FFFFFF"/>
+                <Ellipse Canvas.Left="310" Canvas.Top="-18" Width="230" Height="230">
+                  <Ellipse.Fill><RadialGradientBrush><GradientStop Color="#B0FF6A9A" Offset="0.55"/><GradientStop Color="#40FF4FA0" Offset="0.72"/><GradientStop Color="#00FF4FA0" Offset="1"/></RadialGradientBrush></Ellipse.Fill>
+                </Ellipse>
+                <Ellipse Canvas.Left="350" Canvas.Top="22" Width="150" Height="150">
+                  <Ellipse.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                    <GradientStop Color="#FFE04A" Offset="0"/><GradientStop Color="#FF9A3D" Offset="0.42"/><GradientStop Color="#FF4D7D" Offset="0.75"/><GradientStop Color="#E0249A" Offset="1"/>
+                  </LinearGradientBrush></Ellipse.Fill>
+                  <Ellipse.Clip>
+                    <CombinedGeometry GeometryCombineMode="Exclude">
+                      <CombinedGeometry.Geometry1><RectangleGeometry Rect="0,0,150,150"/></CombinedGeometry.Geometry1>
+                      <CombinedGeometry.Geometry2>
+                        <GeometryGroup>
+                          <RectangleGeometry Rect="0,84,150,2.5"/><RectangleGeometry Rect="0,95,150,3.5"/><RectangleGeometry Rect="0,106,150,4.5"/>
+                          <RectangleGeometry Rect="0,118,150,5.5"/><RectangleGeometry Rect="0,130,150,6.5"/><RectangleGeometry Rect="0,142,150,8"/>
+                        </GeometryGroup>
+                      </CombinedGeometry.Geometry2>
+                    </CombinedGeometry>
+                  </Ellipse.Clip>
+                </Ellipse>
+                <Path Fill="#3A1656" Data="__CITY_FAR__"/>
+                <Path Data="__CITY_NEAR__">
+                  <Path.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#2A0F48" Offset="0"/><GradientStop Color="#160828" Offset="1"/></LinearGradientBrush></Path.Fill>
+                </Path>
+                <Path Fill="#B0FF7AD9" Data="__CITY_LIGHTS__"/>
+                <Rectangle Canvas.Left="-80" Canvas.Top="170" Width="780" Height="26">
+                  <Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#40164E" Offset="0"/><GradientStop Color="#120A24" Offset="1"/></LinearGradientBrush></Rectangle.Fill>
+                </Rectangle>
+                <Path Data="__CITY_NEAR__" Opacity="0.35" Fill="#5A1C70">
+                  <Path.RenderTransform><ScaleTransform ScaleY="-0.3" CenterY="170"/></Path.RenderTransform>
+                </Path>
+                <Rectangle Canvas.Left="-80" Canvas.Top="167" Width="780" Height="5">
+                  <Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#00FF5FA8" Offset="0.15"/><GradientStop Color="#CCFF6FA8" Offset="0.6"/><GradientStop Color="#00FF5FA8" Offset="1"/></LinearGradientBrush></Rectangle.Fill>
+                </Rectangle>
+                <Rectangle Canvas.Left="356" Canvas.Top="175" Width="138" Height="2.5" RadiusX="1" RadiusY="1" Fill="#D0FF8A5A"/>
+                <Rectangle Canvas.Left="370" Canvas.Top="180" Width="110" Height="2" RadiusX="1" RadiusY="1" Fill="#B0FF6A7A"/>
+                <Rectangle Canvas.Left="386" Canvas.Top="185" Width="78" Height="2" RadiusX="1" RadiusY="1" Fill="#90FF4D9A"/>
+                <Rectangle Canvas.Left="400" Canvas.Top="190" Width="50" Height="1.5" RadiusX="1" RadiusY="1" Fill="#70E0249A"/>
+                <Path Fill="#07040F" Data="__PALM_L__"/>
+                <Path Fill="#07040F" Data="__PALM_R__"/>
+                </Canvas>
+                <Rectangle Width="250" Height="196">
+                  <Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="1,0"><GradientStop Color="#FF0F0C23" Offset="0"/><GradientStop Color="#C00F0C23" Offset="0.35"/><GradientStop Color="#000F0C23" Offset="1"/></LinearGradientBrush></Rectangle.Fill>
+                </Rectangle>
+                <Rectangle Canvas.Top="176" Width="780" Height="20">
+                  <Rectangle.Fill><LinearGradientBrush StartPoint="0,0" EndPoint="0,1"><GradientStop Color="#000F0C23" Offset="0"/><GradientStop Color="#B0110D27" Offset="1"/></LinearGradientBrush></Rectangle.Fill>
+                </Rectangle>
+              </Canvas>
+              <StackPanel Margin="44,0,0,6" VerticalAlignment="Center" HorizontalAlignment="Left">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock Text="BIG C'S" FontFamily="Segoe UI" FontWeight="Black" FontStyle="Italic" FontSize="68" Foreground="White">
+                    <TextBlock.Effect><DropShadowEffect Color="#000000" BlurRadius="14" ShadowDepth="2" Opacity="0.6"/></TextBlock.Effect>
+                  </TextBlock>
+                  <TextBlock Text="BUILD" FontFamily="Segoe UI" FontWeight="Black" FontStyle="Italic" FontSize="68" Foreground="#FF2BD6" Margin="20,0,0,0">
+                    <TextBlock.Effect><DropShadowEffect Color="#FF2BD6" BlurRadius="24" ShadowDepth="0" Opacity="0.7"/></TextBlock.Effect>
+                  </TextBlock>
+                </StackPanel>
+                <TextBlock Text="Xbox Series titles on PC  &#x2022;  tuned launcher" FontSize="24" FontWeight="SemiBold" Foreground="#E2DCF5" Margin="4,-4,0,0"/>
+              </StackPanel>
+            </Grid>
+
+            <Grid Grid.Row="1" Margin="22,4,22,0">
+              <!-- HOME -->
+              <Grid x:Name="HomePage">
+                <Border x:Name="AdvPanel" Style="{StaticResource Card}">
+                  <TabControl x:Name="Tabs" Background="Transparent" BorderThickness="0"/>
+                </Border>
+                <Border x:Name="SimplePanel" Style="{StaticResource Card}" Padding="32,26">
+                  <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel>
+                      <TextBlock Text="PICK A PRESET, THEN PRESS PLAY" Style="{StaticResource H1}"/>
+                      <TextBlock Text="One click sets every option. Nothing is written until you press PLAY." Style="{StaticResource Body}" Margin="2,4,0,22"/>
+                      <UniformGrid Columns="3">
+                        <StackPanel Margin="0,0,14,0">
+                          <Button x:Name="BtnPresetNormal" Style="{StaticResource GlowBtn}" Height="96">
+                            <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE735;" FontSize="24" VerticalAlignment="Center"/><TextBlock Text="NORMAL" FontFamily="Segoe UI Black" FontSize="24" Margin="14,0,0,0" VerticalAlignment="Center"/></StackPanel>
+                          </Button>
+                          <TextBlock Text="Smooth, with all the fixes on (trees, tattoos, crash guards). Recommended." Style="{StaticResource Body}" Margin="6,12,6,0"/>
+                        </StackPanel>
+                        <StackPanel Margin="7,0,7,0">
+                          <Button x:Name="BtnPresetSteady" Style="{StaticResource GlowBtn}" Height="96">
+                            <Button.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0.4"><GradientStop Color="#7B5CFF" Offset="0"/><GradientStop Color="#3E3BD8" Offset="1"/></LinearGradientBrush></Button.Background>
+                            <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE823;" FontSize="24" VerticalAlignment="Center"/><TextBlock Text="STEADY 30" FontFamily="Segoe UI Black" FontSize="24" Margin="14,0,0,0" VerticalAlignment="Center"/></StackPanel>
+                          </Button>
+                          <TextBlock Text="Locks the game at 30 fps. Less jumpy when the city gets heavy." Style="{StaticResource Body}" Margin="6,12,6,0"/>
+                        </StackPanel>
+                        <StackPanel Margin="14,0,0,0">
+                          <Button x:Name="BtnPresetRt" Style="{StaticResource GlowBtn}" Height="96">
+                            <Button.Background><LinearGradientBrush StartPoint="0,0" EndPoint="1,0.4"><GradientStop Color="#FF9A3D" Offset="0"/><GradientStop Color="#FF2B8A" Offset="1"/></LinearGradientBrush></Button.Background>
+                            <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE706;" FontSize="24" VerticalAlignment="Center"/><TextBlock Text="RAY TRACING" FontFamily="Segoe UI Black" FontSize="24" Margin="14,0,0,0" VerticalAlignment="Center"/></StackPanel>
+                          </Button>
+                          <TextBlock Text="Software ray tracing (no hardware RT yet). On RX 6000 it costs a lot of FPS for little visible change. Leave off." Style="{StaticResource Body}" Margin="6,12,6,0"/>
+                        </StackPanel>
+                      </UniformGrid>
+                      <TextBlock x:Name="TxPreset" Text="" FontFamily="Segoe UI Black" FontSize="17" Foreground="#FFD23F" Margin="4,26,0,0"/>
+                      <StackPanel Orientation="Horizontal" Margin="4,14,0,0">
+                        <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE946;" FontSize="16" Foreground="#8F86B0" VerticalAlignment="Top" Margin="0,1,0,0"/>
+                        <TextBlock Text="Your keyboard / mouse settings are kept when you switch presets. Want to tweak everything? Press ADVANCED (bottom right corner)." Style="{StaticResource Body}" Foreground="#A49CC0" Margin="12,0,0,0" MaxWidth="900"/>
+                      </StackPanel>
+                    </StackPanel>
+                  </ScrollViewer>
+                </Border>
+              </Grid>
+
+              <!-- SETTINGS -->
+              <Border x:Name="PageSettings" Style="{StaticResource Card}" Padding="32,24" Visibility="Collapsed">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                  <StackPanel>
+                    <TextBlock Text="SETTINGS" Style="{StaticResource H1}"/>
+                    <TextBlock Text="Launcher settings. The game options themselves are on Home." Style="{StaticResource Body}" Margin="2,4,0,0"/>
+                    <TextBlock Text="Window mode" Style="{StaticResource H2}"/>
+                    <TextBlock Text="Simple = three presets and PLAY. Advanced = every option, the profiles row and the Preview tab. Remembered in system\ui-mode.txt." Style="{StaticResource Body}"/>
+                    <StackPanel Orientation="Horizontal" Margin="0,12,0,0">
+                      <Button x:Name="BtnSetSimple" Style="{StaticResource InnerBtn}" Content="Simple" Width="150"/>
+                      <Button x:Name="BtnSetAdvanced" Style="{StaticResource InnerBtn}" Content="Advanced" Width="150" Margin="12,0,0,0"/>
+                    </StackPanel>
+                    <TextBlock Text="Folders and files" Style="{StaticResource H2}"/>
+                    <Grid x:Name="GridPaths">
+                      <Grid.ColumnDefinitions><ColumnDefinition Width="210"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                    </Grid>
+                    <StackPanel Orientation="Horizontal" Margin="0,14,0,0">
+                      <Button x:Name="BtnLogs" Style="{StaticResource InnerBtn}" ToolTip="Opens system\logs (one .log, .info and .csv per session).">
+                        <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE838;" FontSize="16" VerticalAlignment="Center"/><TextBlock Text="Open logs folder" Margin="10,0,0,0" VerticalAlignment="Center"/></StackPanel>
+                      </Button>
+                    </StackPanel>
+                    <TextBlock Text="How the launcher fits in" Style="{StaticResource H2}"/>
+                    <TextBlock Style="{StaticResource Body}" Text="PLAY and PRE-HEAT write system\bigc-env.bat with only the values that differ from the .bat files, then start the normal chain: start.bat -> settings.bat -> tuned.bat -> bigc-env.bat (last, wins). settings.bat only calls it when XEN_BIGC=1, which only this launcher sets, so the plain .bat files keep working unchanged."/>
+                  </StackPanel>
+                </ScrollViewer>
+              </Border>
+
+              <!-- ABOUT -->
+              <Border x:Name="PageAbout" Style="{StaticResource Card}" Padding="32,24" Visibility="Collapsed">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                  <StackPanel x:Name="SpAbout">
+                    <TextBlock Text="ABOUT" Style="{StaticResource H1}"/>
+                  </StackPanel>
+                </ScrollViewer>
+              </Border>
+
+              <!-- CHANGELOG -->
+              <Border x:Name="PageChangelog" Style="{StaticResource Card}" Padding="32,24" Visibility="Collapsed">
+                <Grid>
+                  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                  <TextBlock Text="CHANGELOG" Style="{StaticResource H1}"/>
+                  <TextBlock x:Name="TxChangelogPath" Grid.Row="1" Style="{StaticResource Body}" Foreground="#8F86B0" Margin="2,4,0,14"/>
+                  <Border Grid.Row="2" CornerRadius="12" Background="#5C090616" BorderBrush="#2A2350" BorderThickness="1" Padding="18,14,8,14">
+                    <ScrollViewer VerticalScrollBarVisibility="Auto">
+                      <TextBlock x:Name="TxChangelog" FontFamily="Consolas" FontSize="13" Foreground="#D6D0EE" TextWrapping="Wrap" Margin="0,0,12,0"/>
+                    </ScrollViewer>
+                  </Border>
+                </Grid>
+              </Border>
+            </Grid>
+          </Grid>
+        </Grid>
+
+        <!-- action bar -->
+        <Grid Grid.Row="2" Margin="26,18,26,0">
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="0.95*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="*"/><ColumnDefinition Width="1.25*"/><ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <Button x:Name="BtnPlay" Grid.Column="0" Style="{StaticResource GlowBtn}" Height="86" ToolTip="Writes bigc-env.bat with your changes and starts the normal chain: start.bat -> start.bat -> settings.bat -> tuned.bat -> bigc-env.bat. Refuses if the game is already running.">
+            <StackPanel Orientation="Horizontal">
+              <Path Data="M 0,0 L 20,12 L 0,24 Z" Fill="White" VerticalAlignment="Center"/>
+              <TextBlock Text="PLAY" FontFamily="Segoe UI Black" FontSize="30" Margin="20,0,0,0" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+          <Border Grid.Column="1" Style="{StaticResource Card}" Margin="16,0,0,0" Padding="18,10">
+            <StackPanel VerticalAlignment="Center">
+              <StackPanel Orientation="Horizontal">
+                <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE7F4;" FontSize="17" Foreground="#CFC6EE" VerticalAlignment="Center"/>
+                <TextBlock Text="Console" FontSize="15" FontWeight="SemiBold" Margin="12,0,0,0" VerticalAlignment="Center"/>
+              </StackPanel>
+              <ComboBox x:Name="CbConsole" Margin="0,8,0,0" Background="#221B44" ToolTip="Which console the title thinks it runs on. It is a command-line word in start.bat (run --console series-s). Series X needs a derived copy of start.bat in %TEMP%\BigC with only that word changed; untested here."/>
+            </StackPanel>
+          </Border>
+          <Button x:Name="BtnPreheat" Grid.Column="2" Style="{StaticResource PreheatBtn}" Margin="16,0,0,0" ToolTip="Close the game first. Builds shaders/pipelines ahead with the SAME env as PLAY (the fingerprint includes PORT_CBV etc.) in a visible window. Quick = warm --used (only what earlier runs drew with: minutes). Full = shaders + warm (everything the game knows: hours the first time, once; closing the window is safe, it resumes where it stopped).">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE771;" FontSize="22" Foreground="#E98CFF" VerticalAlignment="Center"/>
+              <TextBlock Text="PRE-HEAT SHADERS" Margin="12,0,0,0" VerticalAlignment="Center"/>
+            </StackPanel>
+          </Button>
+          <Border Grid.Column="3" Style="{StaticResource Card}" Margin="16,0,0,0" Padding="18,10">
+            <StackPanel VerticalAlignment="Center">
+              <Grid>
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE945;" FontSize="17" Foreground="#CFC6EE" VerticalAlignment="Center"/>
+                  <TextBlock Text="Mode" FontSize="15" FontWeight="SemiBold" Margin="12,0,0,0" VerticalAlignment="Center"/>
+                </StackPanel>
+                <CheckBox x:Name="CkAgain" Style="{StaticResource CheckText}" HorizontalAlignment="Right" Content="second pass (--again)" ToolTip="Re-checks every pipeline already made. Only needed after a graphics driver update."/>
+              </Grid>
+              <ComboBox x:Name="CbMode" Margin="0,8,0,0" Background="#221B44" ToolTip="Quick: BigC-Engine.exe warm --used --jobs N = only the pipelines earlier runs drew with (what start.bat does before every start, but with your overrides in the env). Full: shaders --jobs N then warm --jobs N = every shader and pipeline the game knows; hours the first time, then only new ones. Close the game first; closing the pre-heat window is safe, it resumes."/>
+            </StackPanel>
+          </Border>
+          <Border Grid.Column="4" Style="{StaticResource Card}" Margin="16,0,0,0" Padding="16,10" Width="176">
+            <StackPanel VerticalAlignment="Center">
+              <StackPanel Orientation="Horizontal">
+                <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE950;" FontSize="17" Foreground="#CFC6EE" VerticalAlignment="Center"/>
+                <TextBlock Text="Cores" FontSize="15" FontWeight="SemiBold" Margin="10,0,0,0" VerticalAlignment="Center"/>
+              </StackPanel>
+              <ComboBox x:Name="CbJobs" Margin="0,8,0,0" Background="#221B44" ToolTip="Processes used by shaders/warm. Each one is about one core at idle priority."/>
+            </StackPanel>
+          </Border>
+        </Grid>
+
+        <!-- profiles row -->
+        <Grid x:Name="ProfRow" Grid.Row="3" Margin="26,14,26,0">
+          <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+          <Grid.ColumnDefinitions>
+            <ColumnDefinition Width="1.35*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/>
+          </Grid.ColumnDefinitions>
+          <Border Grid.Column="0" Style="{StaticResource Card}" Height="60" Padding="18,0,10,0">
+            <Grid VerticalAlignment="Center">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+              <TextBlock FontFamily="{StaticResource Icons}" Text="&#xE81E;" FontSize="20" Foreground="#CFC6EE" VerticalAlignment="Center"/>
+              <TextBlock Grid.Column="1" Text="Profiles" FontSize="15" FontWeight="SemiBold" Margin="12,0,16,0" VerticalAlignment="Center"/>
+              <ComboBox x:Name="CbProfiles" Grid.Column="2" Background="#221B44" ToolTip="Saved setting sets (system\profiles\*.txt). Pick one, then Load. Hover a profile to see who it is for."/>
+            </Grid>
+          </Border>
+          <Button x:Name="BtnLoad" Grid.Column="1" Style="{StaticResource CardBtn}" Margin="14,0,0,0" Width="140" ToolTip="Loads every option from the chosen profile.">
+            <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE838;" FontSize="18" VerticalAlignment="Center"/><TextBlock Text="Load" Margin="12,0,0,0" VerticalAlignment="Center"/></StackPanel>
+          </Button>
+          <Border Grid.Column="2" Style="{StaticResource Card}" Height="60" Margin="14,0,0,0" Padding="10,0">
+            <Grid VerticalAlignment="Center">
+              <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+              <TextBox x:Name="TbProfileName" Height="40" Background="#221B44" ToolTip="Name for a new profile (saved as profiles\name.txt)."/>
+              <TextBlock x:Name="TxNameHint" Text="new profile name" Foreground="#7F769F" FontSize="13.5" Margin="12,0,0,0" VerticalAlignment="Center" IsHitTestVisible="False"/>
+              <Button x:Name="BtnSave" Grid.Column="1" Style="{StaticResource InnerBtn}" Margin="10,0,0,0" ToolTip="Saves every option as KEY=VALUE text in profiles\.">
+                <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE74E;" FontSize="17" VerticalAlignment="Center"/><TextBlock Text="Save" Margin="10,0,0,0" VerticalAlignment="Center"/></StackPanel>
+              </Button>
+            </Grid>
+          </Border>
+          <Button x:Name="BtnReset" Grid.Column="3" Style="{StaticResource OutlineBtn}" Margin="14,0,0,0" ToolTip="Every option back to today's proven values (the Default column of the table at the top of BigC.ps1).">
+            <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE72C;" FontSize="18" VerticalAlignment="Center"/><TextBlock Text="Reset to proven defaults" Margin="12,0,0,0" VerticalAlignment="Center"/></StackPanel>
+          </Button>
+          <Button x:Name="BtnChain" Grid.Column="4" Style="{StaticResource CardBtn}" Margin="14,0,0,0" ToolTip="Every option back to what the .bat chain gives right now = no overrides at all.">
+            <StackPanel Orientation="Horizontal"><TextBlock FontFamily="{StaticResource Icons}" Text="&#xE71B;" FontSize="18" VerticalAlignment="Center"/><TextBlock Text="Follow the .bat files" Margin="12,0,0,0" VerticalAlignment="Center"/></StackPanel>
+          </Button>
+          <TextBlock x:Name="TxProfileDesc" Grid.Row="1" Grid.ColumnSpan="5" Foreground="#A49CC0" FontSize="13" TextWrapping="Wrap" Margin="20,8,0,0" Text=""/>
+        </Grid>
+
+        <!-- status bar -->
+        <Grid Grid.Row="4" Margin="30,14,22,14">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <Ellipse x:Name="StatusDot" Width="11" Height="11" Fill="#8B5CFF" VerticalAlignment="Center">
+            <Ellipse.Effect><DropShadowEffect Color="#8B5CFF" BlurRadius="10" ShadowDepth="0" Opacity="0.9"/></Ellipse.Effect>
+          </Ellipse>
+          <TextBlock x:Name="TxStatus" Grid.Column="1" Foreground="#CFC8E8" FontSize="13.5" TextWrapping="Wrap" Text="" Margin="16,0,16,0" VerticalAlignment="Center"/>
+          <TextBlock x:Name="TxGame" Grid.Column="2" Foreground="#8F86B0" FontSize="13" Text="Game: checking..." Margin="0,0,16,0" VerticalAlignment="Center"/>
+          <Button x:Name="BtnModeToggle" Grid.Column="3" Style="{StaticResource ModePill}" Tag="advanced" ToolTip="Switch between Simple (presets) and Advanced (every option)."/>
+        </Grid>
+      </Grid>
     </Grid>
-    <!-- tabs -->
-    <Border x:Name="AdvPanel" Grid.Row="1" Background="{StaticResource Card}" CornerRadius="8" BorderBrush="#5500E5D4" BorderThickness="1" Padding="8">
-      <TabControl x:Name="Tabs" Background="Transparent" BorderThickness="0" Padding="4"/>
-    </Border>
-    <!-- simple mode -->
-    <Border x:Name="SimplePanel" Grid.Row="1" Background="{StaticResource Card}" CornerRadius="8" BorderBrush="#5500E5D4" BorderThickness="1" Padding="18">
-      <StackPanel>
-        <TextBlock Text="PICK A PRESET, THEN PRESS PLAY" FontFamily="Segoe UI Black" FontSize="20" Foreground="#00E5D4" Margin="0,0,0,14"/>
-        <UniformGrid Columns="3">
-          <StackPanel Margin="6">
-            <Button x:Name="BtnPresetNormal" Style="{StaticResource Neon}" Content="NORMAL" Height="70"/>
-            <TextBlock Text="Best fps. The proven settings you play now. Recommended." Foreground="#F2F2F2" TextWrapping="Wrap" Margin="4,8,4,0"/>
-          </StackPanel>
-          <StackPanel Margin="6">
-            <Button x:Name="BtnPresetSteady" Style="{StaticResource Neon}" Content="STEADY 30" Height="70" Background="#00E5D4" Foreground="#0E0527"/>
-            <TextBlock Text="Locks the game at 30 fps. Less jumpy when the city gets heavy." Foreground="#F2F2F2" TextWrapping="Wrap" Margin="4,8,4,0"/>
-          </StackPanel>
-          <StackPanel Margin="6">
-            <Button x:Name="BtnPresetRt" Style="{StaticResource Neon}" Content="RAY TRACING" Height="70" Background="#FF8C42" Foreground="#0E0527"/>
-            <TextBlock Text="Beautiful lighting. Lower fps, experimental, may crash." Foreground="#F2F2F2" TextWrapping="Wrap" Margin="4,8,4,0"/>
-          </StackPanel>
-        </UniformGrid>
-        <TextBlock x:Name="TxPreset" Text="" FontFamily="Segoe UI Black" FontSize="16" Foreground="#FFE066" Margin="6,16,0,0"/>
-        <TextBlock Text="Your keyboard / mouse settings are kept when you switch presets. Want to tweak everything? Press ADVANCED (bottom right corner)." Foreground="#00E5D4" TextWrapping="Wrap" Margin="6,8,0,0"/>
-      </StackPanel>
-    </Border>
-    <!-- actions -->
-    <Border Grid.Row="2" Background="{StaticResource Card}" CornerRadius="8" BorderBrush="#55FF2E88" BorderThickness="1" Padding="10" Margin="0,10,0,0">
-      <StackPanel Orientation="Horizontal">
-        <Button x:Name="BtnPlay" Style="{StaticResource Neon}" Content="PLAY" Width="150" ToolTip="Writes bigc-env.bat with your changes and starts the normal chain: start.bat -> start.bat -> settings.bat -> tuned.bat -> bigc-env.bat. Refuses if the game is already running."/>
-        <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
-          <TextBlock Text="Console" Foreground="#00E5D4" FontWeight="Bold"/>
-          <ComboBox x:Name="CbConsole" Width="220" ToolTip="Which console the title thinks it runs on. It is a command-line word in start.bat (run --console series-s). Series X needs a derived copy of start.bat in %TEMP%\BigC with only that word changed; untested here."/>
-        </StackPanel>
-        <Rectangle Width="1" Fill="#5500E5D4" Margin="18,0"/>
-        <Button x:Name="BtnPreheat" Style="{StaticResource Neon}" Content="PRE-HEAT SHADERS" Background="#00E5D4" Foreground="#0E0527" FontSize="16" ToolTip="Close the game first. Builds shaders/pipelines ahead with the SAME env as PLAY (the fingerprint includes PORT_CBV etc.) in a visible window. Quick = warm --used (only what earlier runs drew with: minutes). Full = shaders + warm (everything the game knows: hours the first time, once; closing the window is safe, it resumes where it stopped)."/>
-        <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
-          <TextBlock Text="Mode" Foreground="#00E5D4" FontWeight="Bold"/>
-          <ComboBox x:Name="CbMode" Width="270" ToolTip="Quick: BigC-Engine.exe warm --used --jobs N = only the pipelines earlier runs drew with (what start.bat does before every start, but with your overrides in the env). Full: shaders --jobs N then warm --jobs N = every shader and pipeline the game knows; hours the first time, then only new ones."/>
-        </StackPanel>
-        <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
-          <TextBlock Text="Cores" Foreground="#00E5D4" FontWeight="Bold"/>
-          <ComboBox x:Name="CbJobs" Width="190" ToolTip="Processes used by shaders/warm. Each one is about one core at idle priority."/>
-        </StackPanel>
-        <StackPanel Margin="12,0,0,0" VerticalAlignment="Center">
-          <CheckBox x:Name="CkAgain" Content="second pass (--again)" ToolTip="Re-checks every pipeline already made. Only needed after a graphics driver update."/>
-          <TextBlock Text="Close the game first. Quick = minutes. Full = hours the first time; closing the window is safe, it resumes." Foreground="#00E5D4" FontSize="11" TextWrapping="Wrap" MaxWidth="230" Margin="0,4,0,0"/>
-        </StackPanel>
-        <Rectangle Width="1" Fill="#5500E5D4" Margin="18,0"/>
-        <Button x:Name="BtnLogs" Style="{StaticResource Small}" Content="Open logs folder" VerticalAlignment="Center" ToolTip="Opens system\logs (one .log, .info and .csv per session)."/>      </StackPanel>
-    </Border>
-    <!-- profiles -->
-    <Border x:Name="ProfRow" Grid.Row="3" Background="{StaticResource Card}" CornerRadius="8" BorderBrush="#5500E5D4" BorderThickness="1" Padding="10" Margin="0,8,0,0">
-      <StackPanel Orientation="Horizontal">
-        <TextBlock Text="PROFILES" FontFamily="Segoe UI Black" FontSize="16" Foreground="#00E5D4" VerticalAlignment="Center" Margin="0,0,10,0"/>
-        <ComboBox x:Name="CbProfiles" Width="220" VerticalAlignment="Center"/>
-        <Button x:Name="BtnLoad" Style="{StaticResource Small}" Content="Load" Margin="6,0,0,0" ToolTip="Loads every option from the chosen profile."/>
-        <TextBox x:Name="TbProfileName" Width="180" Margin="18,0,0,0" VerticalAlignment="Center" ToolTip="Name for a new profile (saved as profiles\name.txt)."/>
-        <Button x:Name="BtnSave" Style="{StaticResource Small}" Content="Save" Margin="6,0,0,0" ToolTip="Saves every option as KEY=VALUE text in profiles\."/>
-        <Button x:Name="BtnReset" Style="{StaticResource Small}" Content="Reset to proven defaults" Margin="18,0,0,0" Background="#FF2E88" Foreground="White" ToolTip="Every option back to today's proven values (the Default column of the table at the top of BigC.ps1)."/>
-        <Button x:Name="BtnChain" Style="{StaticResource Small}" Content="Follow the .bat files" Margin="6,0,0,0" ToolTip="Every option back to what the .bat chain gives right now = no overrides at all."/>
-      </StackPanel>
-    </Border>
-    <!-- status -->
-    <Grid Grid.Row="4" Margin="2,8,2,0">
-      <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-      <Button x:Name="BtnModeToggle" Grid.Column="2" Style="{StaticResource Small}" Content="ADVANCED" Margin="10,0,0,0" VerticalAlignment="Center" Background="#FF2E88" Foreground="White" ToolTip="Switch between Simple (presets) and Advanced (every option)."/>
-      <TextBlock x:Name="TxGame" Grid.Column="0" FontWeight="Bold" Foreground="#00E5D4" Text="Game: checking..." Margin="0,0,16,0"/>
-      <TextBlock x:Name="TxStatus" Grid.Column="1" Foreground="#F2F2F2" TextWrapping="Wrap" Text=""/>
-    </Grid>
-  </Grid>
+  </Border>
 </Window>
 '@
+$Xaml = $Xaml.Replace('__CITY_FAR__', (New-CityData $CityFar $Horizon)).Replace('__CITY_NEAR__', (New-CityData $CityNear $Horizon)).Replace('__CITY_LIGHTS__', (New-CityLights $CityNear $Horizon))
+$Xaml = $Xaml.Replace('__PALM_L__', $PalmL).Replace('__PALM_R__', $PalmR)
 
 $win = [Windows.Markup.XamlReader]::Parse($Xaml)
 $Tabs       = $win.FindName('Tabs')
@@ -913,11 +1608,73 @@ $CbMode     = $win.FindName('CbMode')
 $CkAgain    = $win.FindName('CkAgain')
 $CbProfiles = $win.FindName('CbProfiles')
 $TbProfileName = $win.FindName('TbProfileName')
+$RootBorder = $win.FindName('RootBorder')
+$StatusDot  = $win.FindName('StatusDot')
 $TxPreview  = $null
 $script:Ctl['_CONSOLE'] = $CbConsole
 $script:Ctl['_JOBS']    = $CbJobs
 $script:Ctl['_MODE']    = $CbMode
 $script:Ctl['_AGAIN']   = $CkAgain
+
+# The window fits the screen it opens on (the design size is 1460 x 1075).
+$wa = [Windows.SystemParameters]::WorkArea
+if ($win.Width -gt $wa.Width - 20)   { $win.Width  = [math]::Max($win.MinWidth,  $wa.Width - 20) }
+if ($win.Height -gt $wa.Height - 20) { $win.Height = [math]::Max($win.MinHeight, $wa.Height - 20) }
+
+# Whole window scales with its size (design size 1460 x 1075): a smaller window shrinks
+# everything evenly instead of cutting it off or adding scroll bars.
+$script:UiScale = New-Object Windows.Media.ScaleTransform(1, 1)
+$RootBorder.Child.LayoutTransform = $script:UiScale
+$win.Add_SizeChanged({
+    $s = [math]::Min($win.ActualWidth / 1460, $win.ActualHeight / 1075)
+    $s = [math]::Max(0.5, [math]::Min(1.0, $s))
+    $script:UiScale.ScaleX = $s; $script:UiScale.ScaleY = $s
+})
+
+# Own title bar: drag and resize come from WindowChrome; these are the three caption buttons.
+$BtnMax = $win.FindName('BtnMax')
+$win.FindName('BtnMin').Add_Click({ $win.WindowState = 'Minimized' })
+$BtnMax.Add_Click({ if ($win.WindowState -eq 'Maximized') { $win.WindowState = 'Normal' } else { $win.WindowState = 'Maximized' } })
+$win.FindName('BtnClose').Add_Click({ $win.Close() })
+$win.Add_StateChanged({
+    if ($win.WindowState -eq 'Maximized') { $RootBorder.Margin = '7'; $BtnMax.Content = [string][char]0xE923 }
+    else { $RootBorder.Margin = '0'; $BtnMax.Content = [string][char]0xE922 }
+})
+
+$IconFont = New-Object Windows.Media.FontFamily('Segoe Fluent Icons, Segoe MDL2 Assets')
+$TabGlyph = @{ 'Performance' = 'EC4A'; 'Fixes' = 'EA18'; 'Display' = 'E7F4'; 'Graphics & Lighting' = 'E790'; 'Textures / VRAM' = 'E81E'; 'Input' = 'E7FC'; 'Experimental' = 'F196'; 'Debug' = 'E90F'; 'Preview' = 'E890' }
+$RowGlyph = @{
+    'VICTORY_FRAME_INTERVAL_MS' = 'E823'; 'VICTORY_FRAMEGEN_HUDLESS' = 'E7F4'; 'VICTORY_FRAMEGEN_AHEAD' = 'E799'; 'VICTORY_VSYNC' = 'E9D9'
+    'VICTORY_LIST_IDLE_MOST' = 'E8C8'; 'VICTORY_PIPELINE_WORKERS' = 'E950'; 'VICTORY_THIN_THREADS' = 'E950'; 'VICTORY_SKIP_INTRO' = 'E714'
+    'VICTORY_OUTPUT' = 'E7F4'; 'VICTORY_FSR_VERSION' = 'F4A5'; 'VICTORY_UPSCALER' = 'F4A5'
+    'VICTORY_AMBIENT' = 'E706'; 'VICTORY_AMBIENT_SHADE' = 'E706'; 'VICTORY_AMBIENT_AIR' = 'E706'; 'VICTORY_AMBIENT_REFLECT' = 'E706'; 'VICTORY_AMBIENT_RT' = 'E706'
+    'VICTORY_KEEP_SHOWN' = 'E81E'; 'VICTORY_PANEL' = 'E9D9'; 'VICTORY_PANEL_POS' = 'E799'; 'VICTORY_PANEL_STYLE' = 'E790'
+    'VICTORY_BVH_BUILDER' = 'EA80'; 'VICTORY_ASK_SPREAD' = 'E9F5'; 'VICTORY_ASK_NORESET' = 'E9F5'; 'VICTORY_MEMORY_CARD_MB' = 'E964'; 'VICTORY_BVH_QUARANTINE' = 'E7EF'
+    'VICTORY_CARD_ROOM_FOR_TARGETS_MB' = 'E964'; 'VICTORY_CARD_BUFFERS_MB' = 'E964'; 'VICTORY_CARD_WINDOWS_MB' = 'E964'; 'VICTORY_CARD_WINDOWS_PERCENT' = 'E964'; 'VICTORY_WINDOWS_BAR_MB' = 'E964'
+    'VICTORY_KBM_PC' = 'E765'; 'VICTORY_NATIVE_KEYS' = 'E765'; 'VICTORY_KEYMAP' = 'E8A5'
+    'VICTORY_MOUSE_SENS' = 'E962'; 'VICTORY_MOUSE_INVERT_Y' = 'E962'; 'VICTORY_NATIVE_MOUSE' = 'E962'; 'VICTORY_MOUSE_RAW' = 'E962'; 'VICTORY_MOUSE_SENS_Y' = 'E962'; 'VICTORY_MOUSE_DEADZONE' = 'E962'
+    'BIGC_CAR_CRASH_TEST' = 'E7EF'; 'VICTORY_WC_NO_BACK_MIN_KB' = 'E7EF'; 'VICTORY_LOG' = 'E9D9'; 'VICTORY_FRAME_TIMES_FILE' = 'E9D9'
+    'VICTORY_RAW_MOVE_PROBE' = 'E80F'; 'VICTORY_PLACED_BY_VIEW' = 'E722'; 'VICTORY_PLACED_COPIED' = 'E77B'; 'VICTORY_BAKE_BY_NAME' = 'E790'; 'VICTORY_PARTIAL_WRITTEN' = 'E81E'
+    'VICTORY_CULL_FLOOR_MB' = 'EA18'; 'VICTORY_RELAY_IDLE_GIVEUP' = 'EA18'; 'VICTORY_LIBRARY_PAGE_SAFE' = 'EA18'; 'VICTORY_WINDOW_SPARE_MB' = 'E8C8'
+    'VICTORY_PANEL_GLASS' = 'E790'; 'VICTORY_PANEL_SCALE' = 'E740'; 'VICTORY_PANEL_ALPHA' = 'E790'; 'VICTORY_PANEL_SENSORS' = 'E9D9'
+    'VICTORY_VRAM_MODE' = 'E964'; 'VICTORY_CARD_BUFFERS_MIN_KB' = 'E964'; 'VICTORY_WINDOWS_BAR_PERCENT' = 'E964'; 'VICTORY_ROOM_REAL' = 'E964'
+    'VICTORY_RAM_TIGHT_WINDOWS' = 'E950'; 'VICTORY_SEGMENT_TIGHT' = 'E950'; 'VICTORY_SEND_SPARE_MB' = 'E950'; 'VICTORY_SCRATCH_SPARE_MB' = 'E950'
+}
+
+function New-Glyph([string]$code, [double]$size, [string]$color = '') {
+    $t = New-Object Windows.Controls.TextBlock
+    $t.FontFamily = $IconFont; $t.Text = [string][char][Convert]::ToInt32($code, 16); $t.FontSize = $size
+    if ($color -ne '') { $t.Foreground = $color }
+    $t.VerticalAlignment = 'Center'; $t.HorizontalAlignment = 'Center'
+    return $t
+}
+
+function Get-RowGlyph($opt) {
+    if ($RowGlyph.ContainsKey($opt.Env)) { return $RowGlyph[$opt.Env] }
+    if (Get-Field $opt 'Proven' $false) { return 'E734' }
+    if ($TabGlyph.ContainsKey($opt.Tab)) { return $TabGlyph[$opt.Tab] }
+    return 'E713'
+}
 
 function Set-Status([string]$msg) { $TxStatus.Text = $msg }
 
@@ -999,84 +1756,97 @@ function New-ToolTipText($opt) {
     return $t
 }
 
+# One option row: icon | bold name (+ star) over a grey plain-words line | control on the right. Thin line under it.
 function New-OptionRow($opt) {
+    $isBool = ($opt.Type -eq 'bool' -or $opt.Type -eq 'preset')
+    $bd = New-Object Windows.Controls.Border
+    $bd.BorderThickness = '0,0,0,1'; $bd.BorderBrush = '#1CFFFFFF'; $bd.Padding = '4,13,10,13'
     $row = New-Object Windows.Controls.Grid
-    $row.Margin = New-Object Windows.Thickness(0, 3, 0, 3)
-    $c1 = New-Object Windows.Controls.ColumnDefinition; $c1.Width = New-Object Windows.GridLength(300)
-    $c2 = New-Object Windows.Controls.ColumnDefinition; $c2.Width = New-Object Windows.GridLength(1, 'Star')
-    $row.ColumnDefinitions.Add($c1); $row.ColumnDefinitions.Add($c2)
+    $c0 = New-Object Windows.Controls.ColumnDefinition; $c0.Width = New-Object Windows.GridLength(54)
+    $c1 = New-Object Windows.Controls.ColumnDefinition; $c1.Width = New-Object Windows.GridLength(1, 'Star')
+    $c2 = New-Object Windows.Controls.ColumnDefinition; $c2.Width = [Windows.GridLength]::Auto
+    $row.ColumnDefinitions.Add($c0); $row.ColumnDefinitions.Add($c1); $row.ColumnDefinitions.Add($c2)
+    $r0 = New-Object Windows.Controls.RowDefinition; $r0.Height = 'Auto'; $r1 = New-Object Windows.Controls.RowDefinition; $r1.Height = 'Auto'
+    $row.RowDefinitions.Add($r0); $row.RowDefinitions.Add($r1)
+    $bd.Child = $row
     $tip = New-ToolTipText $opt
+
+    $ico = New-Glyph (Get-RowGlyph $opt) 20 '#CFC6EE'
+    $ico.HorizontalAlignment = 'Left'; $ico.Margin = '10,0,0,0'
+    [Windows.Controls.Grid]::SetRowSpan($ico, 2); $row.Children.Add($ico) | Out-Null
 
     $lab = New-Object Windows.Controls.TextBlock
     $lab.Text = $opt.Label + $(if (Get-Field $opt 'Proven' $false) { " $Star" } else { '' })
-    $lab.VerticalAlignment = 'Center'; $lab.ToolTip = $tip; $lab.Foreground = '#F2F2F2'
-    if ($opt.Env -eq 'VICTORY_BVH_BUILDER') { $lab.Foreground = '#FF2E88'; $lab.FontWeight = 'Bold' }
-    [Windows.Controls.Grid]::SetColumn($lab, 0); $row.Children.Add($lab) | Out-Null
-    if ($Plain.ContainsKey($opt.Env)) {
-        $r0 = New-Object Windows.Controls.RowDefinition; $r0.Height = 'Auto'; $r1 = New-Object Windows.Controls.RowDefinition; $r1.Height = 'Auto'
-        $row.RowDefinitions.Add($r0); $row.RowDefinitions.Add($r1)
-        $pl = New-Object Windows.Controls.TextBlock
-        $pl.Text = $Plain[$opt.Env]; $pl.Foreground = '#8FE9E0'; $pl.FontSize = 12; $pl.TextWrapping = 'Wrap'; $pl.Margin = '0,1,0,4'
-        [Windows.Controls.Grid]::SetRow($pl, 1); [Windows.Controls.Grid]::SetColumnSpan($pl, 2); $row.Children.Add($pl) | Out-Null
-    }
+    $lab.VerticalAlignment = 'Center'; $lab.ToolTip = $tip; $lab.Foreground = '#F4F0FF'
+    $lab.FontSize = 15.5; $lab.FontWeight = 'SemiBold'; $lab.TextWrapping = 'Wrap'
+    if ($opt.Env -eq 'VICTORY_BVH_BUILDER') { $lab.Foreground = '#FF4FDF'; $lab.FontWeight = 'Bold'; $ico.Foreground = '#FF4FDF' }
+    [Windows.Controls.Grid]::SetColumn($lab, 1); $row.Children.Add($lab) | Out-Null
+
+    $desc = if ($Plain.ContainsKey($opt.Env)) { $Plain[$opt.Env] } else { [string]$opt.Tip }
+    $pl = New-Object Windows.Controls.TextBlock
+    $pl.Text = $desc; $pl.Foreground = '#A49CC0'; $pl.FontSize = 12.5; $pl.TextWrapping = 'Wrap'; $pl.Margin = '0,4,0,0'; $pl.ToolTip = $tip
+    [Windows.Controls.Grid]::SetRow($pl, 1); [Windows.Controls.Grid]::SetColumn($pl, 1)
+    if (-not $isBool) { [Windows.Controls.Grid]::SetColumnSpan($pl, 2) }
+    $row.Children.Add($pl) | Out-Null
 
     $ctl = $null
     switch ($opt.Type) {
         { $_ -eq 'bool' -or $_ -eq 'preset' } {
             $ctl = New-Object Windows.Controls.CheckBox
             $ctl.Content = 'On'
-            $ctl.Foreground = '#9AA0B0'
             $ctl.Add_Checked({ param($s, $e) On-ControlChanged $s.Tag })
             $ctl.Add_Unchecked({ param($s, $e) On-ControlChanged $s.Tag })
         }
         'choice' {
             $ctl = New-Object Windows.Controls.ComboBox
-            $ctl.Width = 330; $ctl.HorizontalAlignment = 'Left'
+            $ctl.Width = 470
             Add-ComboChoices $ctl $opt.Values
             $ctl.Add_SelectionChanged({ param($s, $e) On-ControlChanged $s.Tag })
         }
         'slider' {
             $ctl = New-Object Windows.Controls.Slider
-            $ctl.Width = 260; $ctl.Minimum = [double]$opt.Min; $ctl.Maximum = [double]$opt.Max
+            $ctl.Width = 380; $ctl.Minimum = [double]$opt.Min; $ctl.Maximum = [double]$opt.Max
             $ctl.TickFrequency = [double]$opt.Step; $ctl.IsSnapToTickEnabled = $true
             $ctl.SmallChange = [double]$opt.Step; $ctl.LargeChange = [double]$opt.Step * 5
             $ctl.VerticalAlignment = 'Center'
         }
         'text' {
             $ctl = New-Object Windows.Controls.TextBox
-            $ctl.Width = 420; $ctl.HorizontalAlignment = 'Left'
+            $ctl.Width = 470; $ctl.Height = 38
             $ctl.Add_TextChanged({ param($s, $e) On-ControlChanged $s.Tag })
         }
     }
     $ctl.Tag = $opt; $ctl.ToolTip = $tip
     $script:Ctl[$opt.Env] = $ctl
 
+    $host2 = $ctl
     if ($opt.Type -eq 'slider') {
         $panel = New-Object Windows.Controls.StackPanel; $panel.Orientation = 'Horizontal'
         $val = New-Object Windows.Controls.TextBlock
-        $val.Margin = '10,0,0,0'; $val.VerticalAlignment = 'Center'; $val.Foreground = '#00E5D4'; $val.FontWeight = 'Bold'; $val.MinWidth = 40
+        $val.Margin = '16,0,0,0'; $val.VerticalAlignment = 'Center'; $val.Foreground = '#FF7BEA'; $val.FontWeight = 'Bold'; $val.FontSize = 15; $val.MinWidth = 74
         $val.Text = Format-Number $opt $script:State[$opt.Env]
-        $envTxt = New-Object Windows.Controls.TextBlock
-        $envTxt.Text = ''; $envTxt.Foreground = '#9AA0B0'; $envTxt.Margin = '14,0,0,0'; $envTxt.VerticalAlignment = 'Center'
         $ctl.Tag = @{ Opt = $opt; Val = $val }
         $ctl.Add_ValueChanged({ param($s, $e)
             $s.Tag.Val.Text = Format-Number $s.Tag.Opt $s.Value
             On-ControlChanged $s.Tag.Opt
         })
-        $panel.Children.Add($ctl) | Out-Null; $panel.Children.Add($val) | Out-Null; $panel.Children.Add($envTxt) | Out-Null
-        [Windows.Controls.Grid]::SetColumn($panel, 1); $row.Children.Add($panel) | Out-Null
+        $panel.Children.Add($ctl) | Out-Null; $panel.Children.Add($val) | Out-Null
+        $host2 = $panel
     }
-    elseif ($opt.Type -eq 'bool' -or $opt.Type -eq 'preset') {
-        [Windows.Controls.Grid]::SetColumn($ctl, 1); $row.Children.Add($ctl) | Out-Null
-    }
-    else {
-        $panel = New-Object Windows.Controls.StackPanel; $panel.Orientation = 'Horizontal'
-        $envTxt = New-Object Windows.Controls.TextBlock
-        $envTxt.Text = ''; $envTxt.Foreground = '#9AA0B0'; $envTxt.Margin = '14,0,0,0'; $envTxt.VerticalAlignment = 'Center'
-        $panel.Children.Add($ctl) | Out-Null; $panel.Children.Add($envTxt) | Out-Null
-        [Windows.Controls.Grid]::SetColumn($panel, 1); $row.Children.Add($panel) | Out-Null
-    }
-    return $row
+    $host2.Margin = '18,0,0,0'; $host2.VerticalAlignment = 'Center'
+    [Windows.Controls.Grid]::SetColumn($host2, 2)
+    if ($isBool) { [Windows.Controls.Grid]::SetRowSpan($host2, 2); $host2.Margin = '18,0,14,0' }
+    $row.Children.Add($host2) | Out-Null
+    return $bd
+}
+
+function New-TabHeader([string]$name) {
+    $sp = New-Object Windows.Controls.StackPanel; $sp.Orientation = 'Horizontal'
+    $g = if ($TabGlyph.ContainsKey($name)) { $TabGlyph[$name] } else { 'E713' }
+    $sp.Children.Add((New-Glyph $g 18)) | Out-Null
+    $tb = New-Object Windows.Controls.TextBlock; $tb.Text = $name; $tb.Margin = '10,0,0,0'; $tb.VerticalAlignment = 'Center'
+    $sp.Children.Add($tb) | Out-Null
+    return $sp
 }
 
 # Build the tabs from the table.
@@ -1085,9 +1855,9 @@ foreach ($o in $Options) {
     if (-not $tabPanels.ContainsKey($o.Tab)) {
         $tabOrder += $o.Tab
         $sv = New-Object Windows.Controls.ScrollViewer; $sv.VerticalScrollBarVisibility = 'Auto'
-        $sp = New-Object Windows.Controls.StackPanel; $sp.Margin = '10,8,10,8'
+        $sp = New-Object Windows.Controls.StackPanel; $sp.Margin = '4,0,14,8'
         $sv.Content = $sp
-        $ti = New-Object Windows.Controls.TabItem; $ti.Header = $o.Tab; $ti.Content = $sv
+        $ti = New-Object Windows.Controls.TabItem; $ti.Header = (New-TabHeader $o.Tab); $ti.Content = $sv
         $Tabs.Items.Add($ti) | Out-Null
         $tabPanels[$o.Tab] = @{ Panel = $sp; Group = '' }
     }
@@ -1095,25 +1865,28 @@ foreach ($o in $Options) {
     $g = [string](Get-Field $o 'Group' '')
     if ($g -ne '' -and $g -ne $tp.Group) {
         $h = New-Object Windows.Controls.TextBlock
-        $h.Text = $g; $h.FontFamily = 'Segoe UI Black'; $h.FontSize = 15; $h.Foreground = '#FF2E88'; $h.Margin = '0,14,0,4'
+        $h.Text = $g; $h.FontWeight = 'Bold'; $h.FontSize = 14; $h.Foreground = '#FF4FDF'; $h.Margin = '14,18,0,2'
         $tp.Panel.Children.Add($h) | Out-Null
         $tp.Group = $g
     }
     $tp.Panel.Children.Add((New-OptionRow $o)) | Out-Null
 }
 # Preview tab: the file that PLAY / PRE-HEAT will write.
-$tiP = New-Object Windows.Controls.TabItem; $tiP.Header = 'Preview'
-$spP = New-Object Windows.Controls.StackPanel; $spP.Margin = '10,8,10,8'
+$tiP = New-Object Windows.Controls.TabItem; $tiP.Header = (New-TabHeader 'Preview')
+$spP = New-Object Windows.Controls.StackPanel; $spP.Margin = '14,12,14,8'
 $lbP = New-Object Windows.Controls.TextBlock
 $lbP.Text = "This is system\bigc-env.bat as PLAY or PRE-HEAT will write it: only what differs from start.bat + settings.bat + tuned.bat. settings.bat calls it last (when XEN_BIGC=1), so these lines win."
-$lbP.TextWrapping = 'Wrap'; $lbP.Margin = '0,0,0,8'
+$lbP.TextWrapping = 'Wrap'; $lbP.Margin = '0,0,0,12'; $lbP.Foreground = '#CFC8E8'; $lbP.FontSize = 13.5
 $TxPreview = New-Object Windows.Controls.TextBox
-$TxPreview.IsReadOnly = $true; $TxPreview.FontFamily = 'Consolas'; $TxPreview.FontSize = 12
-$TxPreview.Background = '#1A0B2E'; $TxPreview.Foreground = '#00E5D4'; $TxPreview.BorderBrush = '#5500E5D4'
+$TxPreview.IsReadOnly = $true; $TxPreview.FontFamily = 'Consolas'; $TxPreview.FontSize = 13
+$TxPreview.Background = '#140F2A'; $TxPreview.Foreground = '#8FE9E0'; $TxPreview.BorderBrush = '#2E2756'
+$TxPreview.Padding = '14,10'; $TxPreview.VerticalContentAlignment = 'Top'
 $TxPreview.MinHeight = 380; $TxPreview.AcceptsReturn = $true; $TxPreview.VerticalScrollBarVisibility = 'Auto'
 $spP.Children.Add($lbP) | Out-Null; $spP.Children.Add($TxPreview) | Out-Null
-$tiP.Content = $spP
+$svP = New-Object Windows.Controls.ScrollViewer; $svP.VerticalScrollBarVisibility = 'Auto'; $svP.Content = $spP
+$tiP.Content = $svP
 $Tabs.Items.Add($tiP) | Out-Null
+$Tabs.SelectedIndex = 0
 
 # Fill the controls from the model (State already holds chain + last overrides).
 foreach ($o in $Options) { Push-Control $o ([string]$script:State[$o.Env]) }
@@ -1129,17 +1902,52 @@ $CkAgain.Add_Unchecked({ if (-not $script:Syncing) { $script:Again = '0' } })
 Update-Preview
 
 # Profiles list
+# A profile's description = its first line: "# Big C launcher profile: <text>" (Import-Profile skips # lines, so older launchers ignore it).
+function Get-ProfileDescription([string]$path) {
+    try {
+        $all = [IO.File]::ReadAllLines($path); $first = if ($all.Count -gt 0) { $all[0] } else { '' }
+        if (-not $first -or -not $first.StartsWith('#')) { return '' }
+        $d = $first.TrimStart('#').Trim()
+        $d = $d -replace '^(?i)Big C launcher profile:?\s*', ''
+        $d = $d -replace '\s*KEY=VALUE, one per line\. Empty value = not set\.\s*$', ''
+        return $d.Trim()
+    } catch { return '' }
+}
+# The release profiles come first, in this order; the rest by name.
+$ProfileOrder = @('RECOMMENDED', 'HIGH-END', 'PERFORMANCE', 'LOW-END', '16 GB RAM')
+function Get-ProfileRank([string]$name) {
+    for ($i = 0; $i -lt $ProfileOrder.Count; $i++) { if ($name.StartsWith($ProfileOrder[$i])) { return $i } }
+    return 99
+}
+function Update-ProfileTip {
+    $it = $CbProfiles.SelectedItem
+    $CbProfiles.ToolTip = if ($it -and [string]$it.ToolTip -ne '') { [string]$it.ToolTip } else { 'Saved setting sets (system\profiles\*.txt). Pick one, then Load.' }
+    $tx = $win.FindName('TxProfileDesc')
+    if ($tx) { $tx.Text = if ($it -and [string]$it.ToolTip -ne '') { "$([char]0x2192) " + [string]$it.ToolTip } else { '' } }
+}
 function Update-ProfileList {
     $CbProfiles.Items.Clear()
-    foreach ($f in (Get-ChildItem -LiteralPath $ProfileDir -Filter '*.txt' -File | Sort-Object Name)) {
+    foreach ($f in (Get-ChildItem -LiteralPath $ProfileDir -Filter '*.txt' -File | Sort-Object @{ Expression = { Get-ProfileRank $_.BaseName } }, Name)) {
         $item = New-Object Windows.Controls.ComboBoxItem; $item.Content = $f.BaseName; $item.Tag = $f.FullName
+        $d = Get-ProfileDescription $f.FullName
+        if ($d -ne '') { $item.ToolTip = $d }
         $CbProfiles.Items.Add($item) | Out-Null
     }
     if ($CbProfiles.Items.Count -gt 0) { $CbProfiles.SelectedIndex = 0 }
     # The recommended profile is picked first when it is there.
-    foreach ($item in $CbProfiles.Items) { if ([string]$item.Content -like "SMOOTH MAX*") { $CbProfiles.SelectedItem = $item; break } }
+    foreach ($item in $CbProfiles.Items) { if ([string]$item.Content -like 'RECOMMENDED*') { $CbProfiles.SelectedItem = $item; break } }
+    Update-ProfileTip
 }
 Update-ProfileList
+$CbProfiles.Add_SelectionChanged({
+    Update-ProfileTip
+    $it = $CbProfiles.SelectedItem
+    if ($it -and [string]$it.ToolTip -ne '') { Set-Status ("{0}: {1}  Press Load to use it." -f $it.Content, $it.ToolTip) }
+})
+
+# "new profile name" hint inside the empty name box
+$TxNameHint = $win.FindName('TxNameHint')
+$TbProfileName.Add_TextChanged({ $TxNameHint.Visibility = if ($TbProfileName.Text -eq '') { 'Visible' } else { 'Collapsed' } })
 
 # Buttons
 $BtnPlay.Add_Click({    try { Invoke-Play }    catch { Set-Status "PLAY failed: $($_.Exception.Message)" } })
@@ -1169,6 +1977,105 @@ $win.FindName('BtnSave').Add_Click({
 })
 $win.FindName('BtnReset').Add_Click({ Reset-ToProven; Update-Preview; Set-Status 'Every option is back to the proven defaults (table in BigC.ps1).' })
 $win.FindName('BtnChain').Add_Click({ Reset-ToChain; Update-Preview; Set-Status 'Every option follows the .bat files now (no overrides).' })
+$win.FindName('BtnFluxer').Add_Click({
+    try { Start-Process $FluxerUrl } catch { Set-Status "Could not open the browser: $($_.Exception.Message)" }
+})
+
+# ---------------------------------------------------------------------------
+#  Sidebar pages: Home (options), Settings, About, Changelog
+# ---------------------------------------------------------------------------
+function Get-FirstFile([string[]]$paths) {
+    foreach ($p in $paths) { if ($p -and (Test-Path -LiteralPath $p -PathType Leaf)) { return $p } }
+    return $null
+}
+$ProjectParent = Split-Path -Parent $Project
+
+function New-BodyText([string]$text, [string]$color = '#CFC8E8', [string]$font = '') {
+    $t = New-Object Windows.Controls.TextBlock
+    $t.Text = $text; $t.TextWrapping = 'Wrap'; $t.Foreground = $color; $t.FontSize = 13.5; $t.Margin = '0,2,0,0'
+    if ($font -ne '') { $t.FontFamily = $font; $t.FontSize = 12.5 }
+    return $t
+}
+function New-H2([string]$text) {
+    $t = New-Object Windows.Controls.TextBlock
+    $t.Text = $text; $t.FontWeight = 'Bold'; $t.FontSize = 15; $t.Foreground = '#FF4FDF'; $t.Margin = '0,22,0,8'
+    return $t
+}
+
+function Update-SettingsPage {
+    $grid = $win.FindName('GridPaths')
+    $grid.Children.Clear(); $grid.RowDefinitions.Clear()
+    $hook = if ([IO.File]::ReadAllText((Join-Path $Sys 'settings.bat')).Contains($HookLine)) { 'present (settings.bat calls bigc-env.bat last)' } else { 'not yet: added at the first PLAY / PRE-HEAT (backup settings.bat.prev-bigc)' }
+    $rows = @(
+        @('Project folder', $Project), @('System folder', $Sys), @('Profiles', $ProfileDir), @('Logs', (Join-Path $Sys 'logs')),
+        @('Launcher overrides', (Join-Path $Sys 'bigc-env.bat')), @('Window mode file', $UiModeFile), @('Hook in settings.bat', $hook)
+    )
+    $i = 0
+    foreach ($r in $rows) {
+        $rd = New-Object Windows.Controls.RowDefinition; $rd.Height = 'Auto'; $grid.RowDefinitions.Add($rd)
+        $a = New-BodyText $r[0] '#A49CC0'; $a.Margin = '0,5,0,5'
+        $b = New-BodyText $r[1] '#F4F0FF'; $b.Margin = '0,5,0,5'
+        [Windows.Controls.Grid]::SetRow($a, $i); [Windows.Controls.Grid]::SetRow($b, $i); [Windows.Controls.Grid]::SetColumn($b, 1)
+        $grid.Children.Add($a) | Out-Null; $grid.Children.Add($b) | Out-Null
+        $i++
+    }
+}
+
+$script:AboutBuilt = $false
+function Update-AboutPage {
+    if ($script:AboutBuilt) { return }
+    $sp = $win.FindName('SpAbout')
+    $sp.Children.Add((New-BodyText "Big C's Build: the launcher window for the Big C tuned engine build. PowerShell 5.1 + WPF; it downloads nothing and installs nothing." '#CFC8E8')) | Out-Null
+    $sp.Children.Add((New-H2 'Version')) | Out-Null
+    $lf = Join-Path $Here 'BigC.ps1'
+    if (Test-Path -LiteralPath $lf) { $sp.Children.Add((New-BodyText ('Launcher  system\BigC.ps1, last changed {0}' -f (Get-Item -LiteralPath $lf).LastWriteTime.ToString('yyyy-MM-dd HH:mm', $Inv)) '#F4F0FF')) | Out-Null }
+    $ef = Join-Path $Sys $NewExeName
+    if (Test-Path -LiteralPath $ef) { $sp.Children.Add((New-BodyText ('Engine    system\{0}, built {1}' -f $NewExeName, (Get-Item -LiteralPath $ef).LastWriteTime.ToString('yyyy-MM-dd HH:mm', $Inv)) '#F4F0FF')) | Out-Null }
+    else { $sp.Children.Add((New-BodyText "Engine    system\$NewExeName not found yet" '#F4F0FF')) | Out-Null }
+    $sp.Children.Add((New-H2 'Credits')) | Out-Null
+    $sp.Children.Add((New-BodyText 'Engine: VIctory (eikkapine/victory-amd build) with the Big C patches, GPL-3.0. Upscaling and frame generation: AMD FidelityFX SDK (MIT). DirectX 12 Agility SDK runtime: Microsoft. Launcher and tuning: Big C.' '#CFC8E8')) | Out-Null
+    $readme  = Get-FirstFile @((Join-Path $Project 'README.txt'), (Join-Path $Project 'README.md'))
+    $credits = @()
+    foreach ($p in @((Join-Path $Project 'CREDITS.md'), (Join-Path $Project 'THIRD-PARTY.md'))) { if (Test-Path -LiteralPath $p -PathType Leaf) { $credits += $p } }
+    if ((Test-Path -LiteralPath (Join-Path $ProjectParent 'launcher')) -and (Test-Path -LiteralPath (Join-Path $ProjectParent 'CREDITS.md'))) { $credits += (Join-Path $ProjectParent 'CREDITS.md') }
+    foreach ($p in @($readme) + $credits) {
+        if (-not $p) { continue }
+        try {
+            $sp.Children.Add((New-H2 (Split-Path -Leaf $p))) | Out-Null
+            $box = New-Object Windows.Controls.Border; $box.CornerRadius = '12'; $box.Background = '#5C090616'; $box.BorderBrush = '#2A2350'; $box.BorderThickness = '1'; $box.Padding = '18,14'
+            $box.Child = (New-BodyText ([IO.File]::ReadAllText($p).TrimEnd()) '#D6D0EE' 'Consolas')
+            $sp.Children.Add($box) | Out-Null
+        } catch { }
+    }
+    $script:AboutBuilt = $true
+}
+
+function Update-ChangelogPage {
+    $cl = Get-FirstFile @((Join-Path $Project 'docs\CHANGELOG.md'), (Join-Path $Project 'CHANGELOG.md'), (Join-Path $ProjectParent 'docs\CHANGELOG.md'), (Join-Path $ProjectParent 'repo-bigc\docs\CHANGELOG.md'))
+    if ($cl) {
+        $win.FindName('TxChangelogPath').Text = "Read from $cl"
+        try { $win.FindName('TxChangelog').Text = [IO.File]::ReadAllText($cl).TrimEnd() } catch { $win.FindName('TxChangelog').Text = "Could not read it: $($_.Exception.Message)" }
+    } else {
+        $win.FindName('TxChangelogPath').Text = 'No CHANGELOG.md found (looked in docs\ next to the launcher folder).'
+        $win.FindName('TxChangelog').Text = ''
+    }
+}
+
+function Show-Page([string]$page) {
+    $win.FindName('HomePage').Visibility      = if ($page -eq 'home')      { 'Visible' } else { 'Collapsed' }
+    $win.FindName('PageSettings').Visibility  = if ($page -eq 'settings')  { 'Visible' } else { 'Collapsed' }
+    $win.FindName('PageAbout').Visibility     = if ($page -eq 'about')     { 'Visible' } else { 'Collapsed' }
+    $win.FindName('PageChangelog').Visibility = if ($page -eq 'changelog') { 'Visible' } else { 'Collapsed' }
+    switch ($page) {
+        'settings'  { try { Update-SettingsPage } catch { Set-Status "Settings page: $($_.Exception.Message)" } }
+        'about'     { try { Update-AboutPage } catch { Set-Status "About page: $($_.Exception.Message)" } }
+        'changelog' { Update-ChangelogPage }
+    }
+}
+$win.FindName('NavHome').Add_Checked({      Show-Page 'home' })
+$win.FindName('NavSettings').Add_Checked({  Show-Page 'settings' })
+$win.FindName('NavAbout').Add_Checked({     Show-Page 'about' })
+$win.FindName('NavChangelog').Add_Checked({ Show-Page 'changelog' })
 
 # Simple / Advanced mode. Presets keep the Input tab (mouse, keys) as the user set it.
 $UiModeFile = Join-Path $Here 'ui-mode.txt'
@@ -1177,9 +2084,9 @@ function Set-UiMode([string]$m) {
     $win.FindName('AdvPanel').Visibility    = if ($adv) { 'Visible' } else { 'Collapsed' }
     $win.FindName('ProfRow').Visibility     = if ($adv) { 'Visible' } else { 'Collapsed' }
     $win.FindName('SimplePanel').Visibility = if ($adv) { 'Collapsed' } else { 'Visible' }
-    $win.FindName('BtnModeToggle').Content  = if ($adv) { 'SIMPLE' } else { 'ADVANCED' }
+    $win.FindName('BtnModeToggle').Tag      = if ($adv) { 'advanced' } else { 'simple' }
     $script:UiMode = $m
-    try { Write-AsciiFile $UiModeFile $m } catch { }
+    if (-not $script:NoPersist) { try { Write-AsciiFile $UiModeFile $m } catch { } }
 }
 function Use-SimplePreset([string]$name) {
     $keep = @{}
@@ -1200,6 +2107,8 @@ $win.FindName('BtnPresetNormal').Add_Click({ Use-SimplePreset 'normal' })
 $win.FindName('BtnPresetSteady').Add_Click({ Use-SimplePreset 'steady' })
 $win.FindName('BtnPresetRt').Add_Click({ Use-SimplePreset 'rt' })
 $win.FindName('BtnModeToggle').Add_Click({ if ($script:UiMode -eq 'advanced') { Set-UiMode 'simple' } else { Set-UiMode 'advanced' } })
+$win.FindName('BtnSetSimple').Add_Click({   Set-UiMode 'simple';   $win.FindName('NavHome').IsChecked = $true })
+$win.FindName('BtnSetAdvanced').Add_Click({ Set-UiMode 'advanced'; $win.FindName('NavHome').IsChecked = $true })
 $startMode = 'simple'
 try { if ((Test-Path -LiteralPath $UiModeFile) -and ([IO.File]::ReadAllText($UiModeFile).Trim() -eq 'advanced')) { $startMode = 'advanced' } } catch { }
 Set-UiMode $startMode
@@ -1207,19 +2116,21 @@ Set-UiMode $startMode
 # Status line: is the game running?
 $timer = New-Object Windows.Threading.DispatcherTimer
 $timer.Interval = [TimeSpan]::FromSeconds(2)
-$timer.Add_Tick({
+function Update-GameState {
     $p = Test-GameRunning
     if ($p) {
         $game = @($p | Where-Object { $_.ProcessName -notlike '*.new' })
         if ($game.Count -gt 0) { $TxGame.Text = "Game: RUNNING (pid $($game[0].Id))" }
         else                   { $TxGame.Text = "Pre-heat running ($($p[0].ProcessName), pid $($p[0].Id)) - game not running" }
-        $TxGame.Foreground = '#FF2E88'
+        $TxGame.Foreground = '#FF4FDF'; $StatusDot.Fill = '#FF2BD6'
         $BtnPlay.IsEnabled = $false; $BtnPreheat.IsEnabled = $false
     } else {
-        $TxGame.Text = 'Game: not running'; $TxGame.Foreground = '#00E5D4'
+        $TxGame.Text = 'Game: not running'; $TxGame.Foreground = '#8F86B0'; $StatusDot.Fill = '#8B5CFF'
         $BtnPlay.IsEnabled = $true; $BtnPreheat.IsEnabled = $true
     }
-})
+}
+$timer.Add_Tick({ Update-GameState })
+if ($Snapshot -eq '') { Update-GameState }
 $timer.Start()
 $win.Add_Closed({ $timer.Stop() })
 
@@ -1268,11 +2179,36 @@ if ($SelfTest) {
     Assert (($TxPreview.Text).Contains('set "VICTORY_TEXTURE_MAX=768"')) 'foreign combo value in preview'
     # 6. profiles
     Assert ($CbProfiles.Items.Count -ge 2) "profile list has $($CbProfiles.Items.Count) entries"
-    $rtp = Join-Path $ProfileDir 'RT smooth (Big C).txt'
-    Import-Profile $rtp; Update-Preview
-    Assert ($script:Ctl['VICTORY_BVH_BUILDER'].IsChecked -eq $true) 'RT profile loads (RT ticked)'
-    Assert ($script:State['VICTORY_TEXTURE_KEEP'] -eq '0') 'RT profile has TEXTURE_KEEP=0'
-    Assert ($script:State['VICTORY_AMBIENT'] -eq '0.75') 'RT profile resets ambient to 0.75'
+    # No shipped profile turns ray tracing on (2026-12-05: software RT, costs a lot of fps for little visible change).
+    $rtOn = @(); foreach ($f in (Get-ChildItem -LiteralPath $ProfileDir -Filter '*.txt' -File)) { if ([IO.File]::ReadAllText($f.FullName) -match '(?m)^VICTORY_BVH_BUILDER=1\s*$') { $rtOn += $f.Name } }
+    Assert ($rtOn.Count -eq 0) "no profile turns ray tracing on ($($rtOn -join ', '))"
+    $low = @(Get-ChildItem -LiteralPath $ProfileDir -Filter 'LOW-END*.txt' -File)
+    if ($low.Count -gt 0) {
+        $script:Ctl['VICTORY_AMBIENT'].Value = 1.0
+        Import-Profile $low[0].FullName; Update-Preview
+        Assert ($script:State['VICTORY_TEXTURE_MAX'] -eq '512' -and $script:State['VICTORY_VRAM_MODE'] -eq '8') 'LOW-END profile loads (textures 512, 8 GB card)'
+        Assert ($script:Ctl['VICTORY_ROOM_REAL'].IsChecked -eq $true -and $script:Ctl['VICTORY_BVH_BUILDER'].IsChecked -eq $false) 'LOW-END: strict room ticked, RT off'
+        Assert ($script:State['VICTORY_AMBIENT'] -eq '0.75') 'profile load resets ambient to 0.75'
+    }
+    # 6b. release profiles (2026-12-05): RECOMMENDED first, fixes from tuned.bat; PERFORMANCE clears the picture fixes, keeps the guards
+    Assert ([string]$CbProfiles.Items[0].Content -like 'RECOMMENDED*') "RECOMMENDED is first in the list ($($CbProfiles.Items[0].Content))"
+    Assert ([string]$CbProfiles.SelectedItem.Content -like 'RECOMMENDED*') 'RECOMMENDED is picked at start'
+    Assert ([string]$CbProfiles.SelectedItem.ToolTip -ne '') 'RECOMMENDED has a description'
+    $rec = @(Get-ChildItem -LiteralPath $ProfileDir -Filter 'RECOMMENDED*.txt' -File)
+    if ($rec.Count -gt 0) {
+        Import-Profile $rec[0].FullName; Update-Preview
+        Assert (-not ($TxPreview.Text).Contains('VICTORY_RAW_MOVE_PROBE') -and -not ($TxPreview.Text).Contains('VICTORY_CULL_FLOOR_MB')) 'RECOMMENDED: fixes = tuned.bat, no fix lines'
+        Assert (($TxPreview.Text).Contains('set "VICTORY_KEEP_SHOWN=2"')) 'RECOMMENDED: SMOOTH MAX car fix values'
+    }
+    $perf = @(Get-ChildItem -LiteralPath $ProfileDir -Filter 'PERFORMANCE*.txt' -File)
+    if ($perf.Count -gt 0) {
+        Import-Profile $perf[0].FullName; Update-Preview
+        Assert (($TxPreview.Text).Contains('set "VICTORY_RAW_MOVE_PROBE="') -and ($TxPreview.Text).Contains('set "VICTORY_PLACED_COPIED="')) 'PERFORMANCE: picture fixes cleared'
+        Assert (-not ($TxPreview.Text).Contains('VICTORY_CULL_FLOOR_MB') -and -not ($TxPreview.Text).Contains('VICTORY_RELAY_IDLE_GIVEUP')) 'PERFORMANCE: guards stay on (chain)'
+        Assert ($script:Ctl['VICTORY_RAW_MOVE_PROBE'].IsChecked -eq $false) 'PERFORMANCE: blink fix checkbox unticked'
+    }
+    $script:Ctl['VICTORY_PLACED_COPIED'].IsChecked = $true; $script:Ctl['VICTORY_PLACED_COPIED'].IsChecked = $false
+    Assert (($TxPreview.Text).Contains('set "VICTORY_PLACED_COPIED="')) 'Fixes tab checkbox off -> clears the switch'
     Reset-ToProven; Update-Preview
     Assert ((Get-OverrideLines).Count -eq 0) 'Reset to proven -> no overrides'
     Assert ($script:Ctl['VICTORY_BVH_BUILDER'].IsChecked -eq $false) 'Reset -> RT unticked'
@@ -1292,6 +2228,53 @@ if ($SelfTest) {
     Write-Host ("SelfTest: {0} failure(s)" -f $fails.Count)
     $win.Close()
     if ($fails.Count -gt 0) { exit 1 } else { exit 0 }
+}
+
+# ---------------------------------------------------------------------------
+#  Snapshots: the real window rendered to PNG files (never shown, nothing launched or written except the PNGs).
+#    powershell -NoProfile -ExecutionPolicy Bypass -STA -File BigC.ps1 -Snapshot C:\some\folder
+# ---------------------------------------------------------------------------
+if ($Snapshot -ne '') {
+    $timer.Stop()
+    New-Item -ItemType Directory -Force -Path $Snapshot | Out-Null
+    function Invoke-Pump {
+        $frame = New-Object Windows.Threading.DispatcherFrame
+        [Windows.Threading.Dispatcher]::CurrentDispatcher.BeginInvoke([Windows.Threading.DispatcherPriority]::Background, [Windows.Threading.DispatcherOperationCallback]{ param($f) $f.Continue = $false; return $null }, $frame) | Out-Null
+        [Windows.Threading.Dispatcher]::PushFrame($frame)
+    }
+    function Save-Snap([string]$name, [int]$w, [int]$h) {
+        $root = $win.Content
+        for ($k = 0; $k -lt 2; $k++) {
+            $root.Measure((New-Object Windows.Size($w, $h))); $root.Arrange((New-Object Windows.Rect(0, 0, $w, $h))); $root.UpdateLayout(); Invoke-Pump
+        }
+        $bmp = New-Object Windows.Media.Imaging.RenderTargetBitmap($w, $h, 96, 96, [Windows.Media.PixelFormats]::Pbgra32)
+        $bmp.Render($root)
+        $enc = New-Object Windows.Media.Imaging.PngBitmapEncoder; $enc.Frames.Add([Windows.Media.Imaging.BitmapFrame]::Create($bmp))
+        $path = Join-Path $Snapshot "$name.png"
+        $fs = [IO.File]::Create($path); try { $enc.Save($fs) } finally { $fs.Close() }
+        Write-Host "snapshot $path"
+    }
+    Set-UiMode 'advanced'
+    # The profile picked at start (RECOMMENDED) is loaded first, as a player would (nothing is written).
+    if ($CbProfiles.SelectedItem) { Import-Profile ([string]$CbProfiles.SelectedItem.Tag); Update-Preview }
+    Save-Snap 'home-advanced-1460x1075' 1460 1075
+    Save-Snap 'home-advanced-1280x900' 1280 900
+    for ($i = 0; $i -lt $Tabs.Items.Count; $i++) {
+        $Tabs.SelectedIndex = $i
+        $n = (($tabOrder + @('Preview'))[$i] -replace '[^A-Za-z0-9]+', '-').Trim('-').ToLower()
+        Save-Snap ('tab-{0}-{1}' -f $i, $n) 1460 1075
+    }
+    $Tabs.SelectedIndex = 0
+    Set-UiMode 'simple'
+    Save-Snap 'home-simple-1460x1075' 1460 1075
+    Save-Snap 'home-simple-1280x900' 1280 900
+    Set-UiMode 'advanced'
+    foreach ($pg in @('Settings', 'About', 'Changelog')) {
+        $win.FindName("Nav$pg").IsChecked = $true
+        Save-Snap ('page-' + $pg.ToLower()) 1460 1075
+    }
+    $win.Close()
+    exit 0
 }
 
 $win.ShowDialog() | Out-Null

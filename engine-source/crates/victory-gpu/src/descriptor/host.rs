@@ -647,9 +647,56 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
         null_for(view, at);
         return None;
     };
+    // Patch 29 (counting only): a stand-in made by the pass before a bake
+    // draw, which then bakes the stand-in's gray as the decoration.
+    if crate::texture::BAKING.get() {
+        crate::counters::fix(crate::counters::X_BAKE_NEUTRAL, 1);
+    }
+    // Patch 33 (counting only): the CPU occlusion image's stand-in.
+    if dimension == TEXTURE2D && is_occlusion_image(view) {
+        note_occlusion_standin();
+    }
     // SAFETY: a slot of our heap, a live texture.
     unsafe { host.device.CreateShaderResourceView(texture, Some(&desc), at) };
     Some(texture.clone())
+}
+
+/// Patch 33 (counting only; the gate of ReVIctory cac3d3c's
+/// `VICTORY_OCCLUSION_FAR`, not ported): whether `view` is of the title's
+/// CPU occlusion image, which `CS_InitDepthPyramidWithCpuOcclusion3x3`
+/// reads: a 2D texture of 128x72 R32_FLOAT (linear depths of about 1 to
+/// 2,300). Its gray stand-in reads 0.5 in R, an occluder nearer than
+/// anything, and the GPU's occlusion culling then drops most of the scene
+/// for that frame (trees, buildings, vehicles gone for a blink); upstream
+/// gives it a texture of a far depth instead. Count first (`occl_standin`
+/// in the counters line), port the far texture if it is not zero.
+fn is_occlusion_image(view: &View) -> bool {
+    const R32_FLOAT: u32 = 41;
+    let (width, height, format) = match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => (resource[4], resource[6], desc[0]),
+        View::Shader(r, Some(desc)) if *r != 0 => {
+            let Some((_, texture)) = crate::resource::texture_memory(*r as crate::object::This) else {
+                return false;
+            };
+            let [width, height, ..] = texture.shape();
+            (width, height, desc[0])
+        }
+        _ => return false,
+    };
+    (width, height) == (128, 72) && crate::resource::pc_format(format) == R32_FLOAT
+}
+
+fn note_occlusion_standin() {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    crate::counters::fix(crate::counters::X_OCCLUSION_STANDIN, 1);
+    let n = SEEN.fetch_add(1, Relaxed) + 1;
+    if n.is_power_of_two() {
+        tracing::info!(
+            times = n,
+            "views of the CPU occlusion image (128x72 R32_FLOAT) given the gray stand-in while its texture was not there (patch 33 counter; VICTORY_OCCLUSION_FAR not ported yet)"
+        );
+    }
 }
 
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
@@ -1861,6 +1908,10 @@ pub(crate) fn probe_view_limit() {
             "host view heaps hold {views} views; view indices are clamped to the null slot at the end from the first shader on"
         );
         victory_shader::emit::set_view_heap_limit(views - 1);
+        // (Its line with this one, at the start of the log.)
+        if twins {
+            let _ = raw_layout();
+        }
     });
 }
 
@@ -4951,11 +5002,85 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
             let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
             Some((data as u64, len))
         }
-        View::Placed(_, resource, desc) if resource[0] == 1 => Some((
-            u64::from(desc[10]) | u64::from(desc[11]) << 32,
-            u64::from(resource[4]) | u64::from(resource[5]) << 32,
-        )),
+        View::Placed(_, resource, desc) if resource[0] == 1 => {
+            let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+            Some((
+                u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                if width == 0 { placed_width(view) } else { width },
+            ))
+        }
         _ => None,
+    }
+}
+
+/// Patch 28: whether a placed buffer view whose resource description has
+/// no width is made over the view's own range instead of null
+/// (`VICTORY_PLACED_BY_VIEW=1`; off by default; also a `VICTORY_AB` name).
+/// Read at each such view: the width is a property of the view made then,
+/// and a slot made while the switch was off is remade when its record
+/// changes, as any other.
+fn placed_by_view() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::ab::pick("VICTORY_PLACED_BY_VIEW")
+        .unwrap_or_else(|| *ON.get_or_init(|| std::env::var("VICTORY_PLACED_BY_VIEW").is_ok_and(|v| v.trim() == "1")))
+}
+
+/// The bytes of a buffer the title placed whose resource description has no
+/// width (0), by its view: up to the end of the elements the view shows; 0
+/// where the view shows none either, or with the switch off
+/// ([`placed_by_view`]). Ported from ReVIctory cac3d3c (zeex64), which has
+/// it from Zelbrad/VIda 471c423 and MTrv0's VIctory-AMD-UM.
+///
+/// The title's culling programs for props and trees (`CS_Prop_BatchCull`,
+/// `CS_Tree_BatchCull`, `CS_Tree_BatchCull_ImposterOnly`) store the records
+/// of what they let through into such a view (their UAV at root 1, dword
+/// 16; four dwords a record), and count them into two others that do have a
+/// width. Made null, the records were lost and the counts were not: what
+/// came after drew by right counts over records nobody had written, and
+/// props, plants and trees were there or not by where the camera pointed
+/// (the tree flicker reported on RX 6000). Counted either way in the
+/// `fixes/5s` part of the counters line (`pbv_with`, `pbv_without`,
+/// `pbv_saved`), so an A/B shows what the switch changed.
+fn placed_width(view: &View) -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SEEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+    let View::Placed(unordered, resource, desc) = view else {
+        return 0;
+    };
+    let base = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    let width = buffer_range(view)
+        .filter(|&(start, bytes)| bytes != 0 && start >= base)
+        .map_or(0, |(start, bytes)| start - base + bytes);
+    let with = width != 0;
+    crate::counters::fix(if with { crate::counters::X_PBV_WITH } else { crate::counters::X_PBV_WITHOUT }, 1);
+    let on = placed_by_view();
+    let seen = SEEN[usize::from(with)].fetch_add(1, Relaxed) + 1;
+    if seen.is_power_of_two() {
+        tracing::info!(
+            unordered,
+            address = format_args!("{base:#x}"),
+            width,
+            on,
+            without_elements = SEEN[0].load(Relaxed),
+            with_elements = SEEN[1].load(Relaxed),
+            "placed buffer views whose description has no width (VICTORY_PLACED_BY_VIEW=1: made by the view's range; off: null): resource {resource:?}, view {:?}",
+            &desc[..10]
+        );
+    }
+    if on && with {
+        crate::counters::fix(crate::counters::X_PBV_SAVED, 1);
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| {
+            tracing::info!(
+                unordered,
+                address = format_args!("{base:#x}"),
+                width,
+                "the first placed buffer view without a width made over the view's own range instead of null (VICTORY_PLACED_BY_VIEW=1)"
+            );
+        });
+        width
+    } else {
+        0
     }
 }
 
@@ -5095,7 +5220,12 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
     // Patch 09: where a slot is the driver's record of a descriptor, not the
     // descriptor ([`slot_layouts`]), nothing is written there (the test of
     // its bytes below refuses it anyway: the record begins with a pointer).
+    // Such a record is not written; what its pointer leads to is, where a
+    // trial at the start has proven that moves it ([`move_raw_probed`]).
     if slot_layouts()[0][0] == SlotLayout::Records {
+        if move_raw_probed(at, start, bytes, by) {
+            return true;
+        }
         GUARD[GUARD_MOVE_RAW].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return false;
     }
@@ -5106,7 +5236,8 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
     let word = |i: usize| u32::from_le_bytes([words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3]]);
     let address = u64::from(word(0)) | u64::from(word(1)) << 32;
     if address != start || word(2) != bytes || start >> 48 != 0 {
-        return false;
+        // Not that descriptor: as this host's were found to be, if they were.
+        return move_raw_probed(at, start, bytes, by);
     }
     let moved = start + u64::from(by);
     // SAFETY: this thread's own slot (it has slots of its own: the caller
@@ -5119,6 +5250,402 @@ pub(crate) fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, 
     }
     true
 }
+
+/// Whether raw views are moved on a host whose descriptors are not the ones
+/// [`move_raw`] knows, by a layout found at the start ([`raw_layout`];
+/// `VICTORY_RAW_MOVE_PROBE=1`, off by default in the engine as every Big C
+/// switch is, set by the launcher's `tuned.bat`; unset or `0`: only those it
+/// knows, as before; `2`: a layout through a pointer is also used where its
+/// trial could not read back what a heap the card sees got).
+fn raw_move_probe() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("VICTORY_RAW_MOVE_PROBE").as_deref().map(str::trim) {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// The low 48 bits of a descriptor's address field: a GPU address.
+const ADDRESS_BITS: u64 = (1 << 48) - 1;
+
+/// Where a host's descriptor of a raw buffer view holds the view's first
+/// byte and its length ([`raw_layout_of`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RawLayout {
+    /// Bytes of a descriptor that were looked at (at most 64).
+    len: usize,
+    /// Where the descriptor is: `None`, where the handle points; or the
+    /// byte offset there of a pointer to it (an RX 9070 XT: the handle
+    /// points at a pointer, a hash, the resource and an offset).
+    through: Option<usize>,
+    /// Byte offset of the address: its low 48 bits, the 16 above are kept.
+    address: usize,
+    /// Byte offset of the length (32 bits).
+    size: usize,
+    /// Bytes one count of the length stands for: 1 or 4.
+    unit: u32,
+}
+
+fn le_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    bytes.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes)
+}
+
+fn le_u64(bytes: &[u8], at: usize) -> Option<u64> {
+    bytes.get(at..at + 8).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes)
+}
+
+/// The layout three descriptors of raw views of one buffer show: `a` of
+/// `bytes` bytes from GPU address `start`, `b` of as many from 16 bytes on,
+/// `c` of 16 bytes fewer from `start`. One field must hold the address (48
+/// bits on a dword; what is above them the same in all three), one the
+/// length in bytes or dwords, and every other byte must be the same in all
+/// three: a descriptor that differs anywhere else holds something that is
+/// not understood (an end address, a checksum), and is left alone.
+fn raw_layout_of(a: &[u8], b: &[u8], c: &[u8], start: u64, bytes: u32) -> Option<RawLayout> {
+    let len = a.len().min(b.len()).min(c.len()).min(64);
+    let (a, b, c) = (a.get(..len)?, b.get(..len)?, c.get(..len)?);
+    if start >> 48 != 0 || bytes < 32 || !bytes.is_multiple_of(4) {
+        return None;
+    }
+    let mut address = None;
+    for at in (0..len.saturating_sub(7)).step_by(4) {
+        let (qa, qb, qc) = (le_u64(a, at)?, le_u64(b, at)?, le_u64(c, at)?);
+        if qa & ADDRESS_BITS == start && qb & ADDRESS_BITS == start + 16 && qc == qa && qa >> 48 == qb >> 48 {
+            if address.is_some() {
+                return None;
+            }
+            address = Some(at);
+        }
+    }
+    let address = address?;
+    let mut size = None;
+    for at in (0..len.saturating_sub(3)).step_by(4) {
+        // (Not the address's own dwords.)
+        if at + 4 > address && at < address + 8 {
+            continue;
+        }
+        let (wa, wb, wc) = (le_u32(a, at)?, le_u32(b, at)?, le_u32(c, at)?);
+        for unit in [1, 4] {
+            if wa == bytes / unit && wb == wa && wc == (bytes - 16) / unit {
+                if size.is_some() {
+                    return None;
+                }
+                size = Some((at, unit));
+            }
+        }
+    }
+    let (size, unit) = size?;
+    let explained = |i: usize| (address..address + 6).contains(&i) || (size..size + 4).contains(&i);
+    let same = (0..len).all(|i| explained(i) || (a.get(i) == b.get(i) && a.get(i) == c.get(i)));
+    same.then_some(RawLayout { len, through: None, address, size, unit })
+}
+
+/// A descriptor's bytes as hexadecimal digits, for the log.
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(2 * bytes.len());
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+/// Whether `[at, at + len)` is committed memory that is read and written
+/// like any other (asked of the system; this thread's last answer is kept).
+fn writable(at: usize, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_READWRITE, VirtualQuery};
+    thread_local! {
+        static KNOWN: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    }
+    let Some(end) = at.checked_add(len) else { return false };
+    let (from, to) = KNOWN.get();
+    if at >= from && end <= to {
+        return true;
+    }
+    // SAFETY: plain data filled in by the query.
+    let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+    if n == 0 || info.State != MEM_COMMIT || info.Protect & 0xff != PAGE_READWRITE || info.Protect & PAGE_GUARD != 0 {
+        return false;
+    }
+    let from = info.BaseAddress as usize;
+    let to = from + info.RegionSize;
+    if at < from || end > to {
+        return false;
+    }
+    KNOWN.set((from, to));
+    true
+}
+
+/// The memory of the descriptor the handle at `at` stands for, by `layout`.
+fn descriptor_at(at: usize, layout: &RawLayout) -> Option<usize> {
+    let Some(through) = layout.through else { return Some(at) };
+    let mut pointer = [0u8; 8];
+    crate::host::read_into((at + through) as *const u8, &mut pointer)
+        .then(|| u64::from_le_bytes(pointer) as usize)
+        .filter(|p| *p >= 1 << 16 && p.is_multiple_of(4))
+}
+
+/// The memory of the descriptor at `at` if, by `layout`, it says exactly
+/// `bytes` from GPU address `start`.
+fn raw_shows(at: usize, layout: &RawLayout, start: u64, bytes: u32) -> Option<usize> {
+    let descriptor = descriptor_at(at, layout)?;
+    let mut held = [0u8; 64];
+    let held = held.get_mut(..layout.len)?;
+    if !crate::host::read_into(descriptor as *const u8, held) {
+        return None;
+    }
+    let (address, size) = (le_u64(held, layout.address)?, le_u32(held, layout.size)?);
+    (bytes.is_multiple_of(layout.unit) && address & ADDRESS_BITS == start && size == bytes / layout.unit).then_some(descriptor)
+}
+
+/// [`move_raw`] by `layout`: only a descriptor that says exactly `bytes`
+/// from `start`, and one reached through a pointer only in memory that is
+/// surely there to write. False: not moved, and nothing written.
+fn move_by_layout(at: usize, layout: &RawLayout, start: u64, bytes: u32, by: u32) -> bool {
+    let moved = start + u64::from(by);
+    if by >= bytes || moved >> 48 != 0 || !by.is_multiple_of(layout.unit) {
+        return false;
+    }
+    let Some(descriptor) = raw_shows(at, layout, start, bytes) else { return false };
+    if layout.through.is_some() && !writable(descriptor, layout.len) {
+        return false;
+    }
+    // SAFETY: this thread's own slot (as in `move_raw`), read just now, and
+    // where it is reached through a pointer, memory asked about just now;
+    // both fields lie in the descriptor's first `layout.len` bytes.
+    unsafe {
+        let address = (descriptor + layout.address) as *mut u64;
+        address.write_unaligned(address.read_unaligned() & !ADDRESS_BITS | moved);
+        ((descriptor + layout.size) as *mut u32).write_unaligned((bytes - by) / layout.unit);
+    }
+    true
+}
+
+/// This host's [`RawLayout`], found once ([`probe_view_limit`], or the first
+/// view to be moved) by [`probe_raw_layout`]. `None`: nothing understood, or
+/// not proven; then, as before, only a descriptor [`move_raw`] knows is
+/// moved.
+fn raw_layout() -> Option<RawLayout> {
+    static LAYOUT: std::sync::OnceLock<Option<RawLayout>> = std::sync::OnceLock::new();
+    *LAYOUT.get_or_init(|| {
+        if raw_move_probe() == 0 {
+            tracing::info!("raw buffer view descriptors of this host are not looked at (VICTORY_RAW_MOVE_PROBE=1 looks): only the layout known is moved, other raw twins that do not begin on 16 bytes stay null");
+            None
+        } else {
+            probe_raw_layout()
+        }
+    })
+}
+
+/// Finds this host's [`RawLayout`]: raw views of a small buffer of our own
+/// are made in a heap the card does not see, and what their handles point
+/// at is read. Where that is no descriptor [`raw_layout_of`] understands,
+/// each pointer in it is followed and what lies behind is looked at the
+/// same way; a layout found so is used only once a trial in these heaps of
+/// our own has shown that the same view made in another slot has a
+/// descriptor of its own, that a moved one is copied as moved (over an
+/// older copy too, in a heap the card sees too) and that nothing else
+/// changes. The lines say what was seen.
+///
+/// An RX 9070 XT left every raw twin that does not begin on 16 bytes null
+/// (the frame line: 1,000 to 1,400 a frame in the world, all of them null,
+/// in each of nine logs of 2026-12-02), where RX 7900 cards moved them: its
+/// handles point at a pointer, a hash, the resource and an offset, not at
+/// the address, bytes and flags `move_raw` asks for. Shaders read zeros
+/// through a null twin, and a title ring is on 16 bytes in one frame and
+/// off them in the next: trees flickered there (ReVIctory, 2026-12-03;
+/// ported from ReVIctory pull request 36).
+fn probe_raw_layout() -> Option<RawLayout> {
+    use std::fmt::Write as _;
+    /// The first view: `DWORDS` dwords from dword `FIRST` of the buffer.
+    const FIRST: u64 = 16;
+    const DWORDS: u32 = 256;
+    const KIND: D3D12_DESCRIPTOR_HEAP_TYPE = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    // (Each way out says so in the log: no line at all means this did not run.)
+    let Some(host) = host() else {
+        tracing::warn!("raw buffer view descriptors of this host were not looked at: no host device yet (raw twins that do not begin on 16 bytes stay null)");
+        return None;
+    };
+    let Some((buffer, _)) = host.upload_buffer(64 << 10) else {
+        tracing::warn!("raw buffer view descriptors of this host were not looked at: no buffer to make views of (raw twins that do not begin on 16 bytes stay null)");
+        return None;
+    };
+    let heap_of = |count: u32, seen: bool| -> Option<(ID3D12DescriptorHeap, usize)> {
+        let flags = if seen { D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE } else { D3D12_DESCRIPTOR_HEAP_FLAG_NONE };
+        // SAFETY: plain heap creation and a plain query of it.
+        unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: KIND, NumDescriptors: count, Flags: flags, NodeMask: 0 })
+                .ok()?;
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            Some((heap, start))
+        }
+    };
+    let Some((heap, slots)) = heap_of(6, false) else {
+        tracing::warn!("raw buffer view descriptors of this host were not looked at: no descriptor heap to make them in (raw twins that do not begin on 16 bytes stay null)");
+        return None;
+    };
+    // SAFETY: plain queries.
+    let (step, base) = unsafe { (host.device.GetDescriptorHandleIncrementSize(KIND) as usize, buffer.GetGPUVirtualAddress()) };
+    let len = step.min(64);
+    let slot = |i: usize| slots + i * step;
+    let handle = |ptr: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr };
+    let make = |i: usize, first: u64, count: u32| {
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: first,
+                    NumElements: count,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: a live buffer and a slot of the heap made above.
+        unsafe { host.device.CreateShaderResourceView(&buffer, Some(&desc), handle(slot(i))) };
+    };
+    // (Read as memory that may not be there: a handle need not point at any.)
+    let bytes_at = |at: usize, n: usize| -> Option<Vec<u8>> {
+        let mut held = vec![0u8; n];
+        crate::host::read_into(at as *const u8, &mut held).then_some(held)
+    };
+    let shown = |bytes: &Option<Vec<u8>>| bytes.as_deref().map_or_else(|| "unreadable".to_owned(), hex);
+    // The view, one 16 bytes on, one 16 bytes shorter, and the first again.
+    make(0, FIRST, DWORDS);
+    make(1, FIRST + 4, DWORDS);
+    make(2, FIRST, DWORDS - 4);
+    make(3, FIRST, DWORDS);
+    let (start, bytes) = (base + 4 * FIRST, 4 * DWORDS);
+    let records = [0, 1, 2, 3].map(|i| bytes_at(slot(i), len));
+    let mut notes = String::new();
+    let layout = 'found: {
+        let [Some(a), Some(b), Some(c), Some(again)] = &records else { break 'found None };
+        if let Some(direct) = raw_layout_of(a, b, c, start, bytes) {
+            break 'found Some(direct);
+        }
+        for through in (0..len.saturating_sub(7)).step_by(8) {
+            let pointers = [a, b, c, again].map(|record| le_u64(record, through).unwrap_or(0) as usize);
+            let [pa, pb, pc, pagain] = pointers;
+            if pa == pb || pa == pc || pb == pc || pointers.iter().any(|p| *p < 1 << 16 || !p.is_multiple_of(4)) {
+                continue;
+            }
+            // (Twice the bytes for the line; the first `len` are looked at.)
+            let behind = pointers.map(|p| bytes_at(p, 2 * len).or_else(|| bytes_at(p, len)));
+            let _ = write!(notes, " | behind the pointers at +{through} ({pa:#x}, {pb:#x}, {pc:#x}, again {pagain:#x}): {}, {}, {}, again {}", shown(&behind[0]), shown(&behind[1]), shown(&behind[2]), shown(&behind[3]));
+            let [Some(ia), Some(ib), Some(ic), Some(_)] = &behind else { continue };
+            let (Some(ia), Some(ib), Some(ic)) = (ia.get(..len), ib.get(..len), ic.get(..len)) else { continue };
+            let Some(found) = raw_layout_of(ia, ib, ic, start, bytes) else {
+                let _ = write!(notes, ": not understood");
+                continue;
+            };
+            let found = RawLayout { through: Some(through), ..found };
+            let _ = write!(notes, ": {found:?}");
+            if pagain == pa {
+                let _ = write!(notes, "; the same view made again has the same descriptor, which so cannot be moved for one slot alone");
+                continue;
+            }
+            // The trial: slot 0 is copied, moved 8 bytes on, and copied again.
+            let copy = |to: usize, from: usize| {
+                // SAFETY: slots of live heaps of our own that nothing else uses.
+                unsafe { host.device.CopyDescriptorsSimple(1, handle(to), handle(from), KIND) };
+            };
+            let seen = heap_of(2, true);
+            let seen_slot = |i: usize| seen.as_ref().map(|(_, slots)| slots + i * step);
+            copy(slot(4), slot(0));
+            if let Some(to) = seen_slot(0) {
+                copy(to, slot(0));
+            }
+            let moved = move_by_layout(slot(0), &found, start, bytes, 8);
+            copy(slot(4), slot(0));
+            copy(slot(5), slot(0));
+            for to in [seen_slot(0), seen_slot(1)].into_iter().flatten() {
+                copy(to, slot(0));
+            }
+            let direct = RawLayout { through: None, ..found };
+            let (on, left) = (start + 8, bytes - 8);
+            let shows = |at: usize, start: u64, bytes: u32| raw_shows(at, &found, start, bytes).is_some();
+            let seen_shows = |at: usize| shows(at, on, left) || raw_shows(at, &direct, on, left).is_some();
+            let ours = [
+                ("moved", moved),
+                ("its slot says so", shows(slot(0), on, left)),
+                ("a copy over an older copy says so", shows(slot(4), on, left)),
+                ("a new copy says so", shows(slot(5), on, left)),
+                ("the same view in another slot is as it was", shows(slot(3), start, bytes)),
+                ("the next slot is as it was", shows(slot(1), start + 16, bytes)),
+            ];
+            let theirs = [
+                ("a copy over an older copy in a heap the card sees says so", seen_slot(0).is_some_and(seen_shows)),
+                ("a new copy there says so", seen_slot(1).is_some_and(seen_shows)),
+            ];
+            let _ = write!(notes, "; trial:");
+            for (what, held) in ours.iter().chain(&theirs) {
+                let _ = write!(notes, " {what}: {held};");
+            }
+            for (name, at) in [("slot 0", Some(slot(0))), ("the copy over a copy", Some(slot(4))), ("the card's heap's slot 0", seen_slot(0)), ("its slot 1", seen_slot(1))] {
+                let Some(at) = at else { continue };
+                let record = bytes_at(at, len);
+                let behind = descriptor_at(at, &found).and_then(|p| bytes_at(p, len));
+                let _ = write!(notes, " {name} at {at:#x}: {}, behind it {};", shown(&record), shown(&behind));
+            }
+            drop(seen);
+            let ours = ours.iter().all(|(_, held)| *held);
+            let theirs = theirs.iter().all(|(_, held)| *held);
+            if ours && (theirs || raw_move_probe() == 2) {
+                break 'found Some(found);
+            }
+            let _ = write!(notes, " not proven{}", if ours && !theirs { " for a heap the card sees (VICTORY_RAW_MOVE_PROBE=2 uses the layout all the same)" } else { "" });
+        }
+        None
+    };
+    tracing::info!(
+        step,
+        handles = format_args!("{slots:#x}"),
+        address = format_args!("{start:#x}"),
+        bytes,
+        first = %shown(&records[0]),
+        sixteen_on = %shown(&records[1]),
+        sixteen_fewer = %shown(&records[2]),
+        first_again = %shown(&records[3]),
+        layout = ?layout,
+        "raw buffer view descriptors of this host, for moving raw twins that do not begin on 16 bytes (VICTORY_RAW_MOVE_PROBE=1): {}{notes}",
+        match layout {
+            Some(RawLayout { through: None, address: 0, size: 8, unit: 1, .. }) => "the address, then the bytes, as known",
+            Some(RawLayout { through: None, .. }) => "another layout, understood: such twins are moved by it",
+            Some(_) => "behind a pointer, understood and tried: such twins are moved by it",
+            None => "not understood or not proven: such twins stay null unless they are the layout known",
+        }
+    );
+    drop(heap);
+    layout
+}
+
+/// [`move_raw`] of a descriptor that is not the one it knows: by this host's
+/// layout ([`raw_layout`]), and only where the descriptor says exactly
+/// `bytes` from `start`. False: not moved, and nothing written.
+fn move_raw_probed(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
+    let Some(layout) = raw_layout() else { return false };
+    let moved = move_by_layout(at.ptr, &layout, start, bytes, by);
+    if moved {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| tracing::info!(by, bytes, "the first raw twin that does not begin on 16 bytes moved by this host's layout"));
+    } else {
+        once!(
+            start = format_args!("{start:#x}"),
+            bytes,
+            by,
+            "a raw twin that does not begin on 16 bytes was not moved (left null): its descriptor is not as this host's layout says"
+        );
+    }
+    moved
+}
+
 
 /// The bytes a buffer view the host takes ([`buffer_view_ok`]) shows as a raw
 /// view (first dword, dwords, and the bytes past that dword it begins: a raw
@@ -5240,6 +5767,9 @@ fn buffer_srv(
                 shadow.gpu(shadow.span().0) + first * 4
             };
             if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
+                if !is_cpu_staged_slot(twin) {
+                    once!(by, "a raw twin that does not begin on 16 bytes was made in a slot that is not this thread's own: not moved (left null)");
+                }
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -5365,6 +5895,9 @@ fn buffer_uav(
                 shadow.gpu(shadow.span().0) + first * 4
             };
             if by > 0 && !(is_cpu_staged_slot(twin) && move_raw(twin, start, count.saturating_mul(4), by)) {
+                if !is_cpu_staged_slot(twin) {
+                    once!(by, "a raw twin that does not begin on 16 bytes was made in a slot that is not this thread's own: not moved (left null)");
+                }
                 TWINS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 null_buffer_view(twin);
             }
@@ -5835,6 +6368,10 @@ fn make_twinned(
             let len = u64::from(resource[4]) | u64::from(resource[5]) << 32;
             let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
             let words: &[u32; 10] = desc[..10].try_into().unwrap_or(&[0; 10]);
+            // Patch 28: a description without a width whose view has
+            // elements: the view's own range is the buffer
+            // ([`placed_width`]; 0 unless `VICTORY_PLACED_BY_VIEW=1`).
+            let len = if len == 0 { placed_width(view) } else { len };
             // An empty title buffer: nothing to view, and no host copy to
             // look for (#70: such views were in flight at device removals).
             if len == 0 {
@@ -6966,9 +7503,14 @@ mod tests {
         assert_eq!(words(), before);
         if move_raw(at, start, 400, 8) {
             let moved = words();
-            assert_eq!(moved[..8], (start + 8).to_le_bytes());
-            assert_eq!(moved[8..12], 392u32.to_le_bytes());
-            assert_eq!(moved[12..], before[12..]);
+            if before[..8] == start.to_le_bytes() && before[8..12] == 400u32.to_le_bytes() {
+                assert_eq!(moved[..8], (start + 8).to_le_bytes());
+                assert_eq!(moved[8..12], 392u32.to_le_bytes());
+                assert_eq!(moved[12..], before[12..]);
+            } else {
+                // (Another layout, found by `raw_layout`.)
+                assert_ne!(moved, before);
+            }
         } else {
             assert_eq!(words(), before);
         }
@@ -7646,6 +8188,60 @@ mod tests {
         assert_eq!(bits.find_run(190, 8), Some(60));
         // Double-clear returns 0.
         assert_eq!(bits.clear_range(60, 68), 0);
+    }
+
+    /// Descriptors of three raw views as [`raw_layout_of`] is given them.
+    fn raw_three(make: impl Fn(u64, u32) -> Vec<u8>, start: u64, bytes: u32) -> [Vec<u8>; 3] {
+        [make(start, bytes), make(start + 16, bytes), make(start, bytes - 16)]
+    }
+
+    #[test]
+    fn raw_layouts_are_found_or_left_alone() {
+        let (start, bytes) = (0x12_3456_7840u64, 1024u32);
+        // The one `move_raw` knows: the address, the bytes, flags.
+        let known = |address: u64, bytes: u32| {
+            let mut d = vec![0u8; 32];
+            d[..8].copy_from_slice(&address.to_le_bytes());
+            d[8..12].copy_from_slice(&bytes.to_le_bytes());
+            d[12..16].copy_from_slice(&0x3000_7fac_u32.to_le_bytes());
+            d
+        };
+        let [a, b, c] = raw_three(known, start, bytes);
+        assert_eq!(raw_layout_of(&a, &b, &c, start, bytes), Some(RawLayout { len: 32, through: None, address: 0, size: 8, unit: 1 }));
+        // A stride above the address's 48 bits, the length in dwords, further on.
+        let other = |address: u64, bytes: u32| {
+            let mut d = vec![0u8; 64];
+            d[4..8].copy_from_slice(&0xdead_beef_u32.to_le_bytes());
+            d[16..24].copy_from_slice(&(address | 4 << 48).to_le_bytes());
+            d[28..32].copy_from_slice(&(bytes / 4).to_le_bytes());
+            d
+        };
+        let [a, b, c] = raw_three(other, start, bytes);
+        assert_eq!(raw_layout_of(&a, &b, &c, start, bytes), Some(RawLayout { len: 64, through: None, address: 16, size: 28, unit: 4 }));
+        // Its end as well as its length: not understood.
+        let ended = |address: u64, bytes: u32| {
+            let mut d = known(address, bytes);
+            d[16..24].copy_from_slice(&(address + u64::from(bytes)).to_le_bytes());
+            d
+        };
+        let [a, b, c] = raw_three(ended, start, bytes);
+        assert_eq!(raw_layout_of(&a, &b, &c, start, bytes), None);
+        // No address at all (an index into something of the driver's).
+        let index = |address: u64, bytes: u32| {
+            let mut d = vec![0u8; 32];
+            d[..4].copy_from_slice(&((address >> 4) as u32 ^ bytes).to_le_bytes());
+            d
+        };
+        let [a, b, c] = raw_three(index, start, bytes);
+        assert_eq!(raw_layout_of(&a, &b, &c, start, bytes), None);
+        // The address twice.
+        let twice = |address: u64, bytes: u32| {
+            let mut d = known(address, bytes);
+            d[16..24].copy_from_slice(&address.to_le_bytes());
+            d
+        };
+        let [a, b, c] = raw_three(twice, start, bytes);
+        assert_eq!(raw_layout_of(&a, &b, &c, start, bytes), None);
     }
 }
 

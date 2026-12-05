@@ -174,10 +174,101 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
 
+/// Patch 31: the title's batch culling programs, by the first 16 hex digits
+/// of their containers' BLAKE3: `CS_Prop_BatchCull`, `CS_Tree_BatchCull`,
+/// `CS_Tree_BatchCull_ImposterOnly` and `CS_Prop_BatchNoCull` (the four
+/// `host/card_steps.rs` and `draw.rs`'s drop names know too). With
+/// [`cull_floor_mb`] set they are translated with a floor under their stores,
+/// which keeps the title from crashing in its own code. Ported from
+/// ReVIctory c8e29fa (staticman256).
+///
+/// What they do: each dispatch is given one raw unordered-access view of
+/// the title's whole 174 MB heap ([`CULL_VIEW`]) and writes all it makes
+/// through it, at byte addresses it works out from job records it reads
+/// through other views: an interlocked add of 1 at `X + 4 + 20 * i` for an
+/// instance that passes (`X` is dword 9 of the job's record), a second add
+/// at a stride of 16 bytes, and plain stores of the instance slots. The
+/// view bounds nothing: wherever the address comes out, the card writes.
+///
+/// What goes wrong (their RX 9070 XT, every few minutes of play): a burst
+/// of these adds lands at the heap's first bytes instead, every burst seen
+/// within 262 KiB of the heap's start; the records read at submission were
+/// never at fault, so the address goes wrong between the copies and the
+/// program on the card. The start of the heap is not the culling passes'
+/// to write: the title keeps there what it builds for the frame, among it
+/// its descriptor tables and the nodes of its frame allocator's lists. A
+/// count added to a node's pointer moves it by that many bytes; the title
+/// follows it some frames later and faults in its own code (access
+/// violations at +0x4e9b54a among others, at a pointer plus a small
+/// number). Big C's crash #3 (+0x4e9b54a on 12-02, +0x4e9b4b2 "read 0xa" on
+/// 12-05) fits. With the heap in place on the card (`VICTORY_PORT_CONSTANTS=1`,
+/// which Big C runs) nothing on the CPU side sees the adds go by.
+const CULLS: [&str; 4] = ["17af15c4015cb4b6", "55679a0547649d0b", "89d08e561897d4e5", "fdd56d97a806bcca"];
+
+/// The byte of the title's bindless table at which the descriptor of that
+/// view sits (a raw unordered-access view of the whole heap; heap index
+/// `(table + 5920) >> 5`). It is the only view the culling programs load
+/// from that byte.
+const CULL_VIEW: u32 = 5920;
+
+/// `VICTORY_CULL_FLOOR_MB=<MiB>` (off by default: `0` or unset, as before;
+/// upstream's own default is 16): in the culling programs ([`CULLS`]), a
+/// thread whose byte of the whole-heap view lies below this many MiB skips
+/// its store or atomic through it. The check is part of the translated
+/// program (`victory_shader::emit::with_store_floor`), so it holds wherever
+/// the write would have gone: title memory in place (port 1) as much as a
+/// host copy that is landed. A stray add is dropped; what it should have
+/// counted is missing where it belonged either way, so the picture is as it
+/// was; the title's records and list nodes are spared.
+///
+/// The floor is a line drawn between what was seen, not a bound the title
+/// gives: strays within 262 KiB of the start, the records' own places 90 MB
+/// in and more. Culling output the title should ever place below the floor
+/// would be dropped with the strays (plants and props gone for good there,
+/// not for a frame): lower the floor then. Read once at the first
+/// translation: a translated program is what it is for the run, so this is
+/// not a `VICTORY_AB` name.
+fn cull_floor_mb() -> u32 {
+    static MB: OnceLock<u32> = OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_CULL_FLOOR_MB").ok().and_then(|v| v.trim().parse::<u32>().ok()).unwrap_or(0).min(2047)
+    })
+}
+
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    // Patch 31: the title's batch culling programs get a floor under their
+    // stores through the whole-heap view ([`CULLS`], [`cull_floor_mb`]).
+    // Translated anew each run and not cached (the cache keys on the
+    // translator's version and switches, not on this one): an entry made
+    // without the floor, or with another one, is never served for them;
+    // with the switch off the cached translation is served as before.
+    let mb = cull_floor_mb();
+    if mb != 0 {
+        let hash = &blake3::hash(container).to_hex()[..16];
+        if CULLS.contains(&hash) {
+            let (shader, stores) =
+                victory_shader::emit::with_store_floor(CULL_VIEW, mb << 20, || translate(container));
+            match (&shader, stores) {
+                (Err(_), _) => {}
+                // (The translation changed and the view is no longer told
+                // by its table byte: the title is not protected.)
+                (Ok(_), 0) => tracing::warn!(
+                    hash,
+                    "VICTORY_CULL_FLOOR_MB: no store of this culling program was found to go through the view at byte 5920 of its table: nothing keeps it from the first bytes of the title's heap"
+                ),
+                (Ok(_), stores) => tracing::info!(
+                    hash,
+                    stores,
+                    mb,
+                    "VICTORY_CULL_FLOOR_MB: this culling program's stores through its view of the title's whole heap are skipped below that many MiB of it"
+                ),
+            }
+            return shader;
+        }
+    }
     match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
         None => translate(container),

@@ -5,6 +5,15 @@
 //! carries them. Made again twice a second from the counters of the frame-rate
 //! line, memory and textures; a frame itself only copies the box out of a
 //! buffer in the card's memory onto the swap chain's buffer.
+//!
+//! `VICTORY_PANEL_STYLE=vice` is a wider box with smooth text ([`vice`],
+//! [`text`]), glass over the game with `VICTORY_PANEL_GLASS=1` ([`glass`])
+//! and clocks with `VICTORY_PANEL_SENSORS` ([`sensors`]).
+
+mod glass;
+mod sensors;
+mod text;
+mod vice;
 
 use std::collections::VecDeque;
 use std::sync::OnceLock;
@@ -101,15 +110,29 @@ impl Style {
     };
 }
 
-/// The style asked for (`VICTORY_PANEL_STYLE=bigc`; unset or anything else:
-/// the look as before). Read once.
-fn style() -> Style {
-    static STYLE: OnceLock<Style> = OnceLock::new();
-    *STYLE.get_or_init(|| {
+/// The box's look: the strip of rows in a style's colours, or the wide
+/// `vice` box with smooth text.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Look {
+    Hud(Style),
+    Vice,
+}
+
+/// The look asked for (`VICTORY_PANEL_STYLE=bigc|vice`; unset or anything
+/// else: the look as before). Read once. `vice` needs GDI's text: without
+/// it, the `bigc` strip.
+fn look() -> Look {
+    static LOOK: OnceLock<Look> = OnceLock::new();
+    *LOOK.get_or_init(|| {
         let v = std::env::var("VICTORY_PANEL_STYLE").unwrap_or_default();
         match v.trim().to_ascii_lowercase().as_str() {
-            "bigc" | "neon" | "vice" => Style::BIGC,
-            _ => Style::CLASSIC,
+            "vice" if text::available() => Look::Vice,
+            "vice" => {
+                tracing::warn!("panel: no smooth text here (GDI gave no font); the bigc look instead of vice");
+                Look::Hud(Style::BIGC)
+            }
+            "bigc" | "neon" => Look::Hud(Style::BIGC),
+            _ => Look::Hud(Style::CLASSIC),
         }
     })
 }
@@ -624,7 +647,7 @@ impl CpuMeter {
 #[derive(Clone, Copy, Default)]
 struct Counters([u64; COUNTERS]);
 
-const COUNTERS: usize = 11;
+const COUNTERS: usize = 12;
 
 impl Counters {
     fn now() -> Counters {
@@ -646,6 +669,7 @@ impl Counters {
             crate::draw::dropped_now(),
             record_ns,
             crate::draw::drawn(),
+            get(&PREPARING[0]),
         ])
     }
 
@@ -702,6 +726,12 @@ struct Snapshot {
     sys_ram_used_gb: f64,
     sys_ram_total_gb: f64,
     sys_commit_gb: f64,
+    sys_commit_total_gb: f64,
+    /// Of a frame: copying back, and the title memory copies of preparing.
+    back_ms: f64,
+    copies_ms: f64,
+    /// Clocks and the card's temperature (`vice`, `VICTORY_PANEL_SENSORS`).
+    sensors: sensors::Readings,
     history_ms: Vec<f32>,
 }
 
@@ -905,15 +935,20 @@ struct Buffers {
     turn: usize,
     /// It is not in the card's buffer yet.
     fresh: bool,
-    /// `card` has already been copied into once and now sits in `COPY_SOURCE`.
+    /// `card` has already been copied into once and now sits in `read`.
     uploaded: bool,
+    /// The picture is blended by a draw ([`glass`]): `card` is read by the
+    /// pixel shader, not copied.
+    blend: bool,
+    /// The state `card` sits in between uploads.
+    read: D3D12_RESOURCE_STATES,
 }
 
 // SAFETY: free-threaded resources, and memory only written under the presenter's lock.
 unsafe impl Send for Buffers {}
 
 impl Buffers {
-    fn new(host: &Host, format: DXGI_FORMAT, scale: u32, logical_w: u32, logical_h: u32) -> Option<Buffers> {
+    fn new(host: &Host, format: DXGI_FORMAT, scale: u32, logical_w: u32, logical_h: u32, blend: bool) -> Option<Buffers> {
         let width = logical_w * scale;
         let height = logical_h * scale;
         let pitch = (width * bpp(format)? as u32).next_multiple_of(256);
@@ -951,15 +986,40 @@ impl Buffers {
             turn: 0,
             fresh: false,
             uploaded: false,
+            blend,
+            read: if blend { D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } else { D3D12_RESOURCE_STATE_COPY_SOURCE },
         })
     }
 
     fn write_canvas(&mut self, canvas: &Canvas) {
         let picture = canvas.pack(self.scale, self.format, self.pitch as usize);
+        self.write_rows(&picture);
+    }
+
+    /// Puts a picture already in the buffer's layout (`pitch` bytes a
+    /// row) into the next upload.
+    fn write_rows(&mut self, picture: &[u8]) {
+        let len = picture.len().min(self.pitch as usize * self.height as usize);
         self.turn = (self.turn + 1) % UPLOADS;
         // SAFETY: a mapped upload buffer of the picture's size, which the card read a second or more ago.
-        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, picture.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(picture.as_ptr(), self.uploads[self.turn].1, len) };
         self.fresh = true;
+    }
+
+    /// Records the copy of a fresh picture into `card`, left in `read`.
+    fn upload(&mut self, list: &ID3D12GraphicsCommandList) {
+        if !std::mem::take(&mut self.fresh) {
+            return;
+        }
+        // SAFETY: an open list and live buffers of one size.
+        unsafe {
+            if self.uploaded {
+                list.ResourceBarrier(&[transition(&self.card, self.read, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            list.CopyResource(&self.card, &self.uploads[self.turn].0);
+            list.ResourceBarrier(&[transition(&self.card, D3D12_RESOURCE_STATE_COPY_DEST, self.read)]);
+        }
+        self.uploaded = true;
     }
 
     fn copy_to(
@@ -969,24 +1029,9 @@ impl Buffers {
         (screen_w, screen_h): (u32, u32),
         (dst_x, dst_y): (u32, u32),
     ) {
+        self.upload(list);
         // SAFETY: an open list and live resources; the box lies within both.
         unsafe {
-            if std::mem::take(&mut self.fresh) {
-                if self.uploaded {
-                    list.ResourceBarrier(&[transition(
-                        &self.card,
-                        D3D12_RESOURCE_STATE_COPY_SOURCE,
-                        D3D12_RESOURCE_STATE_COPY_DEST,
-                    )]);
-                }
-                list.CopyResource(&self.card, &self.uploads[self.turn].0);
-                list.ResourceBarrier(&[transition(
-                    &self.card,
-                    D3D12_RESOURCE_STATE_COPY_DEST,
-                    D3D12_RESOURCE_STATE_COPY_SOURCE,
-                )]);
-                self.uploaded = true;
-            }
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 pResource: std::mem::transmute_copy(&self.card),
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
@@ -1038,6 +1083,10 @@ pub(super) struct Panel {
     changed: bool,
     buffers: Option<Buffers>,
     failed: bool,
+    /// The `vice` look's blend (`VICTORY_PANEL_GLASS`), once it is made;
+    /// or that it could not be, and the box is copied.
+    glass: Option<glass::Glass>,
+    glass_failed: bool,
     /// Live shader-compilation banner state (shown automatically whenever `pipeline::making() > 0`).
     compile_making: u64,
     compile_peak: u64,
@@ -1066,6 +1115,8 @@ impl Panel {
             changed: false,
             buffers: None,
             failed: false,
+            glass: None,
+            glass_failed: false,
             compile_making: 0,
             compile_peak: 0,
             compile_since: now,
@@ -1128,6 +1179,10 @@ impl Panel {
             return;
         }
         let Some(host) = super::host() else { return };
+        if look() == Look::Vice {
+            // (Once; nothing unless asked for.)
+            sensors::start();
+        }
         self.cpu.sample();
         let frames = f64::from(self.frames);
         let counters = Counters::now();
@@ -1161,7 +1216,7 @@ impl Panel {
         let [buf_bytes, bvh_bytes] = crate::shadow::vram_breakdown();
         let known = rt_bytes + tex_bytes + buf_bytes + bvh_bytes;
         let other = local.map(|s| s.CurrentUsage.saturating_sub(known));
-        let (sys_used, sys_total, sys_commit, _) = system_memory();
+        let (sys_used, sys_total, sys_commit, sys_commit_total) = system_memory();
         let (gpu_name, dedicated) = gpu_info(host);
         let (fg_mode, fg_total) = crate::framegen::hud_status();
         let upscaler = crate::external::upscaler_status();
@@ -1206,6 +1261,10 @@ impl Panel {
             sys_ram_used_gb: gib(sys_used),
             sys_ram_total_gb: gib(sys_total),
             sys_commit_gb: gib(sys_commit),
+            sys_commit_total_gb: gib(sys_commit_total),
+            back_ms: c[5] / 1e3,
+            copies_ms: c[11] / 1e3,
+            sensors: sensors::latest(),
             history_ms: self.history.iter().copied().collect(),
         });
         self.changed = true;
@@ -1238,32 +1297,83 @@ impl Panel {
         let mut hud_box = None;
 
         if draw_hud && let Some(snap) = self.snap.as_ref() {
-            // (The title row is decided once a frame: the box, its picture
-            // and the copy agree.)
-            let brand = brand_shown();
-            let logical_h = box_h(brand.is_some());
-            if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale, b.height) != (format, scale, logical_h * scale)) {
-                // (What the card may still read stays: a picture's size changes once or twice in a run.)
-                std::mem::forget(self.buffers.take());
-                self.buffers = Buffers::new(host, format, scale, BASE_W, logical_h);
-                self.failed = self.buffers.is_none();
-                self.changed = true;
-            }
-            if let Some(buffers) = &mut self.buffers {
-                if std::mem::take(&mut self.changed) {
-                    buffers.write_canvas(&paint_hud(snap, brand, style()));
+            match look() {
+                Look::Hud(st) => {
+                    // (The title row is decided once a frame: the box, its picture
+                    // and the copy agree.)
+                    let brand = brand_shown();
+                    let logical_h = box_h(brand.is_some());
+                    if self.buffers.as_ref().is_none_or(|b| (b.format, b.scale, b.height, b.blend) != (format, scale, logical_h * scale, false)) {
+                        // (What the card may still read stays: a picture's size changes once or twice in a run.)
+                        std::mem::forget(self.buffers.take());
+                        self.buffers = Buffers::new(host, format, scale, BASE_W, logical_h, false);
+                        self.failed = self.buffers.is_none();
+                        self.changed = true;
+                    }
+                    if let Some(buffers) = &mut self.buffers {
+                        if std::mem::take(&mut self.changed) {
+                            buffers.write_canvas(&paint_hud(snap, brand, st));
+                        }
+                        let (w, h) = size(scale, brand.is_some());
+                        let (dst_x, dst_y) = panel_origin(corner(), (width, height), (w, h));
+                        buffers.copy_to(&list.list, back, (width, height), (dst_x, dst_y));
+                        hud_box = Some((dst_x, dst_y, w.min(width), h.min(height)));
+                    }
                 }
-                let (w, h) = size(scale, brand.is_some());
-                let (dst_x, dst_y) = panel_origin(corner(), (width, height), (w, h));
-                buffers.copy_to(&list.list, back, (width, height), (dst_x, dst_y));
-                hud_box = Some((dst_x, dst_y, w.min(width), h.min(height)));
+                Look::Vice => {
+                    // Glass (`VICTORY_PANEL_GLASS`) is decided once a frame:
+                    // the picture, its buffer and the draw agree. The draw's
+                    // pipeline is made at the first frame that wants it; if
+                    // it cannot be, the box is copied from then on.
+                    let want_glass = glass::wanted() && !self.glass_failed;
+                    if want_glass && self.glass.as_ref().is_none_or(|g| g.format != format) {
+                        match glass::Glass::new(host, format) {
+                            Ok(made) => self.glass = Some(made),
+                            Err(err) => {
+                                tracing::warn!(%err, "panel: the glass look could not be made; the box is copied instead");
+                                self.glass_failed = true;
+                            }
+                        }
+                    }
+                    let glass_on = want_glass && !self.glass_failed;
+                    let (w, h) = vice::size(scale);
+                    // Blended, the picture is RGBA whatever the swap chain is.
+                    let picture_format = if glass_on { DXGI_FORMAT_R8G8B8A8_UNORM } else { format };
+                    if self.buffers.as_ref().is_none_or(|b| (b.format, b.width, b.height, b.blend) != (picture_format, w, h, glass_on)) {
+                        std::mem::forget(self.buffers.take());
+                        self.buffers = Buffers::new(host, picture_format, 1, w, h, glass_on);
+                        self.failed = self.buffers.is_none();
+                        self.changed = true;
+                    }
+                    if let Some(buffers) = &mut self.buffers {
+                        if std::mem::take(&mut self.changed) {
+                            match vice::paint(snap, scale, glass_on) {
+                                Some(picture) if glass_on => buffers.write_rows(&picture.rows(buffers.pitch as usize)),
+                                Some(picture) => buffers.write_canvas(&picture.flatten(|_, _| [0, 0, 0])),
+                                None => self.failed = true,
+                            }
+                        }
+                        let (dst_x, dst_y) = panel_origin(corner(), (width, height), (w, h));
+                        if glass_on && let Some(made) = self.glass.as_ref() {
+                            buffers.upload(&list.list);
+                            let linear = format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+                            if !made.record(host, &list.list, back, &buffers.card, (width, height), (dst_x, dst_y), (w, h), buffers.pitch, linear) {
+                                tracing::warn!("panel: no render target view for the glass look; the box is copied instead");
+                                self.glass_failed = true;
+                            }
+                        } else {
+                            buffers.copy_to(&list.list, back, (width, height), (dst_x, dst_y));
+                        }
+                        hud_box = Some((dst_x, dst_y, w.min(width), h.min(height)));
+                    }
+                }
             }
         }
 
         if draw_banner {
             if self.banner.as_ref().is_none_or(|b| (b.format, b.scale) != (format, scale)) {
                 std::mem::forget(self.banner.take());
-                self.banner = Buffers::new(host, format, scale, BANNER_W, BANNER_H);
+                self.banner = Buffers::new(host, format, scale, BANNER_W, BANNER_H, false);
                 self.banner_failed = self.banner.is_none();
                 self.compile_changed = true;
             }
@@ -1312,7 +1422,7 @@ mod tests {
     }
 
 
-    fn test_snapshot() -> Snapshot {
+    pub(super) fn test_snapshot() -> Snapshot {
         Snapshot {
         fps: 32.0,
         fg_mode: 4,
@@ -1344,12 +1454,22 @@ mod tests {
         cpu_name: "AMD RYZEN 7 9800X3D".into(),
         ram_name: "32GB DDR5-6000".into(),
         cpu_pct: 34.0,
-        cores_pct: vec![60.0, 40.0, 90.0, 20.0],
+        cores_pct: vec![60.0, 40.0, 90.0, 20.0, 19.0, 22.0, 20.0, 23.0, 18.0, 21.0, 7.0, 100.0],
         proc_ram_gb: 32.4,
         sys_ram_used_gb: 41.2,
         sys_ram_total_gb: 61.4,
         sys_commit_gb: 48.0,
-        history_ms: vec![28.0, 31.0, 85.0, 32.0],
+        sys_commit_total_gb: 70.0,
+        back_ms: 4.5,
+        copies_ms: 12.3,
+        sensors: sensors::Readings {
+            cpu_mhz: Some(4600),
+            gpu_temp_c: Some(62),
+            gpu_mhz: Some(2720),
+            mem_mhz: Some(1988),
+            gpu_load: Some(98),
+        },
+        history_ms: vec![28.0, 31.0, 85.0, 32.0, 30.0, 29.0, 33.0, 31.0, 30.0, 44.0, 31.0, 30.0],
     }
     }
 

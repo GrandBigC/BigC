@@ -6,8 +6,6 @@ REM  Emulator: VIctory (eikkapine/victory-amd build + Big C patches), tuned for
 REM  an RX 6700 XT 12 GB. See README.md in the folder above.
 REM
 REM  Play.bat               -> plays
-REM  Play (game mode).bat   -> closes useless programs and services first,
-REM                            and reopens Explorer when the game closes
 REM ============================================================================
 
 set "ROOT=%~dp0"
@@ -154,8 +152,6 @@ pushd "%ROOT%"
 "%XEN_EXE%" warm --used --jobs 10
 popd
 
-rem --- game mode (optional): closes useless programs and services; reopens Explorer at the end ---
-if "%XEN_GAME_MODE%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\game-mode.ps1"
 
 rem --- session record in logs\ : emulator log + CPU/RAM/VRAM every 5 s ---
 for /f %%t in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM-dd_HH-mm-ss"') do set "XEN_TS=%%t"
@@ -173,7 +169,6 @@ pushd "%ROOT%"
 start "" /WAIT /B "%XEN_EXE%" run --console series-s "%GAME_EXE%" --execute >"%XEN_LOG%.log" 2>&1
 popd
 
-if "%XEN_GAME_MODE%"=="1" powershell -NoProfile -ExecutionPolicy Bypass -File "%ROOT%\game-mode.ps1" -Restore
 rem keeps the 40 newest sessions
 powershell -NoProfile -Command "Get-ChildItem -LiteralPath '%ROOT%\logs' -File | Where-Object { $_.Extension -in '.log','.csv','.info' } | Sort-Object LastWriteTime -Descending | Select-Object -Skip 120 | Remove-Item"
 echo  Session recorded: system\logs\%XEN_TS%.log

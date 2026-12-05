@@ -95,6 +95,19 @@ fn mapped() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_MAP").is_none_or(|v| v != "0"))
 }
 
+/// Patch 32b: whether a library file whose length is an exact multiple of
+/// 4 KiB is read into memory (with a page of room after it) instead of
+/// mapped (`VICTORY_LIBRARY_PAGE_SAFE=1`; off by default: mapped as before).
+/// The AMD driver reads a little past the end of the blob it is given; a
+/// mapping that ends exactly on a page boundary makes that an access
+/// violation at the library's creation, a crash at start (Leila 0017). Big
+/// C's `host-pipelines.bin` was 1,421,160 B on 12-05 (not a multiple), but
+/// any save can land on one. Read once, at start.
+fn page_safe() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_PAGE_SAFE").is_some_and(|v| v == "1"))
+}
+
 /// Whether the mapped library file's handle is kept open while it is
 /// mapped (see the module's notes: without it a save in the same run turns
 /// the mapping's pages into zeros as they leave memory). On by default;
@@ -223,13 +236,27 @@ impl Blob {
         if next.exists() && std::fs::rename(&next, &path).is_err() {
             tracing::warn!("the host pipeline library saved last could not take the old one's place");
         }
+        // Patch 32b (`VICTORY_LIBRARY_PAGE_SAFE=1`): a file whose length is
+        // a whole number of 4 KiB pages is read, not mapped, with a page of
+        // room after it ([`page_safe`]).
+        let whole_pages = page_safe() && std::fs::metadata(&path).is_ok_and(|m| m.len() > 0 && m.len() % 4096 == 0);
         if mapped()
+            && !whole_pages
             && let Some(file) = Mapped::open(&path)
         {
             return Blob::Mapped(file);
         }
         match std::fs::read(&path) {
-            Ok(bytes) if !bytes.is_empty() => Blob::Held(bytes),
+            Ok(mut bytes) if !bytes.is_empty() => {
+                if whole_pages {
+                    bytes.reserve_exact(4096);
+                    tracing::info!(
+                        bytes = bytes.len(),
+                        "the host pipeline library file is a whole number of 4 KiB pages: read into memory with a page of room after it, not mapped (VICTORY_LIBRARY_PAGE_SAFE=1)"
+                    );
+                }
+                Blob::Held(bytes)
+            }
             _ => Blob::None,
         }
     }
@@ -976,6 +1003,37 @@ mod tests {
         // SAFETY: a plain query on a live library.
         assert!(unsafe { library.library.GetSerializedSize() } > 0);
         assert!(matches!(library._blob, Blob::None));
+    }
+
+    /// Patch 32b: with `VICTORY_LIBRARY_PAGE_SAFE=1` a file of whole pages
+    /// is held with room after it; with the switch unset (as in this test
+    /// run, unless the environment says otherwise) it is mapped as before.
+    #[test]
+    fn a_library_of_whole_pages_is_held_with_room_after_it_when_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LIBRARY_FILE);
+        let pages: Vec<u8> = (0..109 * 4096u32).map(|i| (i * 3) as u8).collect();
+        std::fs::write(&path, &pages).unwrap();
+        let blob = Blob::of(dir.path());
+        assert_eq!(blob.bytes(), &pages[..]);
+        match &blob {
+            Blob::Held(bytes) => {
+                assert!(page_safe() || !mapped());
+                if page_safe() {
+                    assert!(bytes.capacity() >= pages.len() + 4096);
+                }
+            }
+            Blob::Mapped(_) => assert!(!page_safe() && mapped()),
+            Blob::None => panic!("a file of whole pages reads as something"),
+        }
+        // The mapping must go before the file is written again (Windows
+        // refuses a write over a mapped file: error 1224).
+        drop(blob);
+        let odd: Vec<u8> = (0..200_000u32).map(|i| i as u8).collect();
+        std::fs::write(&path, &odd).unwrap();
+        let blob = Blob::of(dir.path());
+        assert!(matches!(blob, Blob::Mapped(_)) || !mapped());
+        assert_eq!(blob.bytes(), &odd[..]);
     }
 
     /// A mapped file reads as the file's bytes, a file written through a

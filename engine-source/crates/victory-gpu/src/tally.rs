@@ -140,3 +140,44 @@ pub(crate) fn made(buffer: &ID3D12Resource, bytes: u64, at: &'static std::panic:
         let _ = buffer.SetPrivateDataInterface(&KEY, &object);
     }
 }
+
+/// Patch 30 (always on, logging only): microseconds spent making D3D
+/// buffers since the last 5 s line, by the line of code that asked
+/// (`Host::shared_buffer`, `upload_buffer`, `mapped_card_buffer`,
+/// `uav_buffer`): what allocation hitches are made of. The 12-04 07:53 log
+/// had 375,458 shared window buffers made in 785 s over 100 min; this
+/// says which call sites those were, so the A/B of `VICTORY_WINDOW_SPARE_MB`
+/// shows where the time went. One lock per buffer made: nothing against the
+/// milliseconds `CreateCommittedResource` takes. Ported from jaxe tally.rs.
+static SPENT: Mutex<Option<HashMap<&'static std::panic::Location<'static>, (u64, u64)>>> = Mutex::new(None);
+
+/// Times one allocation from now until it drops, under `at`.
+pub(crate) struct Timed(&'static std::panic::Location<'static>, std::time::Instant);
+
+impl Timed {
+    pub(crate) fn new(at: &'static std::panic::Location<'static>) -> Self {
+        Self(at, std::time::Instant::now())
+    }
+}
+
+impl Drop for Timed {
+    fn drop(&mut self) {
+        let us = self.1.elapsed().as_micros() as u64;
+        let mut s = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+        let e = s.get_or_insert_with(HashMap::new).entry(self.0).or_insert((0, 0));
+        (e.0, e.1) = (e.0 + us, e.1 + 1);
+    }
+}
+
+/// [`SPENT`] as text, the most time first: `file:line ms (count)`; empty
+/// when nothing was made.
+pub(crate) fn top_spent(n: usize) -> String {
+    let taken = SPENT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let mut v: Vec<_> = taken.into_iter().flatten().map(|(at, (us, c))| (us, c, at)).collect();
+    v.sort_by_key(|x| std::cmp::Reverse(x.0));
+    v.iter()
+        .take(n)
+        .map(|(us, c, at)| format!("{}:{} {} ms ({c})", at.file().rsplit(['/', '\\']).next().unwrap_or(""), at.line(), us / 1000))
+        .collect::<Vec<_>>()
+        .join(", ")
+}

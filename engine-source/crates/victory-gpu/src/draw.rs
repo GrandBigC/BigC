@@ -232,6 +232,57 @@ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 const BAKE_PIXEL_SHADERS: [&str; 4] =
     ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
 
+/// Patch 29: four more bake programs a Big C session bound (2026-12-05 log
+/// 13-24-39, names from the shader store): `PS_BakeDecorations_0010`
+/// (519f4440b7429d67), `PS_DecorationBlend_0011` (fcee612943c008e0),
+/// `PS_DecorationBlend_1011` (22d21ee7c2852275) and `PS_DecorationBlend_0000`
+/// (d126bcae5d5d8d26). Only with [`bake_by_name`].
+const BAKE_PIXEL_SHADERS_MORE: [&str; 4] =
+    ["519f4440b7429d67", "fcee612943c008e0", "22d21ee7c2852275", "d126bcae5d5d8d26"];
+
+/// Patch 29: whether a draw is taken for one of the title's decoration bake
+/// by its pixel program's name inside the container
+/// (`crate::pipeline::Shader::bakes`, 51 programs) or one of
+/// [`BAKE_PIXEL_SHADERS_MORE`], besides the four hashes known before
+/// (`VICTORY_BAKE_BY_NAME=1`; off by default; also a `VICTORY_AB` name). Off,
+/// a bake with any other program gets only the frame's ordinary texture
+/// pass, and a decoration texture not on the card by then is baked as
+/// nothing for the run. Read at each draw.
+fn bake_by_name() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::ab::pick("VICTORY_BAKE_BY_NAME")
+        .unwrap_or_else(|| *ON.get_or_init(|| std::env::var("VICTORY_BAKE_BY_NAME").is_ok_and(|v| v.trim() == "1")))
+}
+
+/// Whether `p` is a draw of the title's decoration bake: by the four hashes
+/// known before (counted as `bake_known`), or with [`bake_by_name`] by the
+/// program's name or the hashes found later (counted as `bake_named`, and
+/// said once in the log the first time one gets the pre-bake pass).
+fn is_bake(p: &HostPipeline) -> bool {
+    let known = p.stages.iter().any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+    if known {
+        crate::counters::fix(crate::counters::X_BAKE_KNOWN, 1);
+        return true;
+    }
+    let named = p.stages.iter().any(|s| s.shader.bakes || BAKE_PIXEL_SHADERS_MORE.contains(&s.shader.hash.as_str()));
+    if !named {
+        return false;
+    }
+    crate::counters::fix(crate::counters::X_BAKE_NAMED, 1);
+    if !bake_by_name() {
+        return false;
+    }
+    static FIRST: std::sync::Once = std::sync::Once::new();
+    FIRST.call_once(|| {
+        let hashes: Vec<&str> = p.stages.iter().map(|s| s.shader.hash.as_str()).collect();
+        tracing::info!(
+            ?hashes,
+            "the first bake draw known only by its program's name gets the pre-bake texture pass (VICTORY_BAKE_BY_NAME=1)"
+        );
+    });
+    true
+}
+
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
 pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -2975,8 +3026,7 @@ impl State {
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
-        let bake = bake_ms > 0
-            && p.stages.iter().any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        let bake = bake_ms > 0 && is_bake(p);
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
@@ -3553,6 +3603,11 @@ impl State {
                 if !has_its_texture && !swaps && !reduced && !placed_elsewhere {
                     refused += 1;
                     crate::descriptor::host::TEX_HEALTH[4].fetch_add(1, Ordering::Relaxed);
+                    // Patch 29 (counting only): refused in the pass before
+                    // a bake draw, which then bakes the slot's stand-in.
+                    if baking {
+                        crate::counters::fix(crate::counters::X_BAKE_REFUSED, 1);
+                    }
                     if full_card_pass() {
                         // Held back for the frames of about four seconds
                         // (`most`), or until the card has room; the pass
@@ -4660,6 +4715,18 @@ impl State {
                 };
             if needs_snapshot {
                 fresh[usize::from(slot / 64)] |= 1u64 << (slot % 64);
+            }
+            // Patch 33 (counting only; the gate of ReVIctory cac3d3c's
+            // `VICTORY_SNAPSHOT_UAV_TABLES`, not ported): a table with
+            // unordered access views, not picked by index, under 256
+            // slots, and whether it is bound in place (read from the
+            // title's slots when the card runs the list, frames after the
+            // title wrote them for its next frame) rather than copied now.
+            if group.has_uav && group.indexed.is_empty() && group.max_dword / 8 < 256 {
+                crate::counters::fix(crate::counters::X_UAV_TABLES, 1);
+                if !needs_snapshot {
+                    crate::counters::fix(crate::counters::X_UAV_TABLES_UNSNAPPED, 1);
+                }
             }
         }
         if !plan.direct.is_empty() {

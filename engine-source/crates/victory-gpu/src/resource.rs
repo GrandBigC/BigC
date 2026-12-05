@@ -1494,6 +1494,14 @@ pub(crate) fn want_level(this: This, first: u32) {
     if host.base == 0 || host.base <= base_level(&r.desc, first) {
         return;
     }
+    // Patch 34: the texture of a view a copy went into holds what title
+    // memory does not: made again from title memory it would lose that
+    // (`VICTORY_PLACED_COPIED`, [`placed_twins`]). It is made whole before
+    // it is first copied into (`crate::texture::twin_copy`), so this keeps
+    // a whole one.
+    if placed_copied() && crate::texture::host_wrote(this as usize) {
+        return;
+    }
     // A copy made without its largest levels for want of room
     // ([`reduce_levels`]) gets them back only once the card has room: until
     // then it stays blurry rather than going back to waiting (black).
@@ -3869,6 +3877,122 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     Some(object)
 }
 
+/// Patch 29: the placed textures made at exactly `address` so far, as
+/// (description without its filler, resource); empty when the shard is
+/// being written just now (diagnostics only: nothing waits for it).
+#[cfg(windows)]
+pub(crate) fn placed_views_at(address: u64) -> Vec<([u32; 14], usize)> {
+    let Ok(map) = placed_shard(address).try_read() else {
+        return Vec::new();
+    };
+    map.iter().filter(|((at, _), _)| *at == address).map(|((_, desc), &r)| (*desc, r)).collect()
+}
+
+/// Patch 34: whether a copy into a title texture also goes into the
+/// textures of the views placed over it before (`VICTORY_PLACED_COPIED=1`;
+/// off by default; also a `VICTORY_AB` name, though a run-level A/B is the
+/// honest one: a view copied into once stays host-written for the run).
+///
+/// The title's decoration bake copies its result (a character's make-up,
+/// stubble, tattoos, the prints on its clothes) into a block-compressed
+/// texture and samples it through a view placed at the same address, often
+/// in another block format or with fewer levels (a BC3 texture of 11 levels
+/// written, a BC7 view of 9 sampled). On the console those are the same
+/// bytes. Here the view has a texture of its own ([`texture_at`]), filled
+/// from title memory, which the copy never reaches: the shirt or the face
+/// shows zeros, or whatever lay in that memory before, where the bake's
+/// result belongs. Big C's user has never seen a print or a tattoo on
+/// anyone (2026-12-05); patch 29's alias line shows the pairs.
+///
+/// With the switch each copy into a title texture is made into the textures
+/// of the views placed over it that are laid out alike ([`placed_twins`],
+/// `crate::texture::twin_copy`), those are never filled from title memory
+/// again, and the slots that show them are made again once the copy has
+/// run. Ported from lobomfz/VIctory-xmem 914276d (psy), itself after
+/// trustno1-coder/VIctory-NVIDIA e530c003 and 523485ba (the twin's own
+/// level: [`host_subresource`]); the copy goes through a buffer, since the
+/// host copies between two block formats in no other way. Not covered: a
+/// view placed after the last copy into the texture under it still fills
+/// from title memory (upstream's `seed_later`; not ported).
+#[cfg(windows)]
+pub(crate) fn placed_copied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    crate::ab::pick("VICTORY_PLACED_COPIED")
+        .unwrap_or_else(|| *ON.get_or_init(|| std::env::var("VICTORY_PLACED_COPIED").is_ok_and(|v| v.trim() == "1")))
+}
+
+/// Patch 34: the levels of a view's texture with description words `view`
+/// if it is laid out as the texture with words `written` at the same
+/// address, so that a copy into a level of that one is a copy into the same
+/// level of this one: the same dimension, width, height and layers,
+/// elements or blocks of the same size, and no more levels. `None` if not.
+fn twin_levels(view: &[u32; 14], written: &[u32; 14]) -> Option<u32> {
+    let block = |f: u32| element(pc_format(f));
+    let levels = view[7] >> 16;
+    (view[0] == written[0]
+        && (view[4], view[5], view[6]) == (written[4], written[5], written[6])
+        && view[7] & 0xFFFF == written[7] & 0xFFFF
+        && (1..=written[7] >> 16).contains(&levels)
+        && block(view[8]).is_some()
+        && block(view[8]) == block(written[8]))
+    .then_some(levels)
+}
+
+/// Patch 34: the textures [`texture_at`] made for views placed where title
+/// texture `this` lies, laid out alike ([`twin_levels`]), each with its
+/// levels: what a copy into `this` is made into as well ([`placed_copied`]).
+/// With the switch off the twins are only counted (`twin_would`) and none
+/// is given.
+#[cfg(windows)]
+pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
+    if this.is_null() {
+        return Vec::new();
+    }
+    let Some((at, d)) = texture_memory(this) else {
+        return Vec::new();
+    };
+    if at.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: 56 bytes in the description's layout.
+    let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
+    let twins: Vec<(This, u32)> = placed_views_at(at as u64)
+        .into_iter()
+        .filter(|&(_, r)| r != this as usize)
+        .filter_map(|(k, r)| twin_levels(&k, &words).map(|levels| (r as This, levels)))
+        .collect();
+    if !placed_copied() {
+        crate::counters::fix(crate::counters::X_TWIN_WOULD, twins.len() as u64);
+        return Vec::new();
+    }
+    twins
+}
+
+/// Patch 34 (after 523485ba): the subresource of a host copy that holds
+/// title subresource `sub` of a texture of `levels` levels a slice, when
+/// the copy begins at title level `base` ([`HostTexture::base`]: held
+/// levels) and holds `host_levels` levels a slice: level - base of the same
+/// slice. `None` where the copy does not hold that level (below its base,
+/// or past its last level). Without it a bake's copy into level 0 of a
+/// 1024x1024 texture went into a held copy's 128x128 level 0, which D3D12
+/// refuses: the list did not close (0x80070057).
+pub(crate) fn host_subresource(sub: u32, levels: u32, base: u32, host_levels: u32) -> Option<u32> {
+    let (levels, host_levels) = (levels.max(1), host_levels.max(1));
+    let (level, slice) = (sub % levels, sub / levels);
+    let held = level.checked_sub(base)?;
+    (held < host_levels).then_some(held + slice * host_levels)
+}
+
+/// Patch 34: the subresource of title texture `this`'s host copy (of
+/// `host_levels` levels a slice) that holds the title's subresource `sub`
+/// ([`host_subresource`]); `None` where the copy does not hold it.
+#[cfg(windows)]
+pub(crate) fn host_sub_of(this: This, sub: u32, host_levels: u32) -> Option<u32> {
+    let (_, d) = texture_memory(this)?;
+    let base = made_copy(this).map_or(0, |c| c.base);
+    host_subresource(sub, d.shape()[3], base, host_levels)
+}
+
 #[cfg(windows)]
 fn lookup_placed_texture(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
@@ -5464,6 +5588,60 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// Patch 34: a view's texture takes a copy into the texture under it
+    /// only where the two are laid out alike: the same size and layers,
+    /// blocks of the same size, and no more levels than the written one
+    /// (`VICTORY_PLACED_COPIED`, after lobomfz 914276d's `twin_levels`).
+    #[test]
+    fn a_view_is_a_twin_of_the_texture_under_it_where_they_are_laid_out_alike() {
+        // Words: dimension, .., width (4, 5), height, layers | levels << 16, format.
+        let words = |width: u32, height: u32, layers: u32, levels: u32, format: u32| {
+            [3, 0, 0, 0, width, 0, height, levels << 16 | layers, format, 1, 0, 0, 0, 0]
+        };
+        // A BC3 texture of 11 levels a bake copies into (77), a BC7 view of
+        // 9 levels over it (98): blocks of 16 bytes both.
+        let written = words(1024, 1024, 1, 11, 77);
+        assert_eq!(twin_levels(&words(1024, 1024, 1, 9, 98), &written), Some(9));
+        assert_eq!(twin_levels(&words(1024, 1024, 1, 11, 78), &written), Some(11), "the same format's sRGB");
+        // Not alike: more levels than were written, none, another size,
+        // other layers, blocks of 8 bytes (BC1), plain texels, a volume.
+        assert_eq!(twin_levels(&words(1024, 1024, 1, 12, 98), &written), None);
+        assert_eq!(twin_levels(&words(1024, 1024, 1, 0, 98), &written), None);
+        assert_eq!(twin_levels(&words(512, 512, 1, 9, 98), &written), None);
+        assert_eq!(twin_levels(&words(1024, 1024, 6, 9, 98), &written), None);
+        assert_eq!(twin_levels(&words(1024, 1024, 1, 9, 71), &written), None);
+        assert_eq!(twin_levels(&words(1024, 1024, 1, 9, 28), &written), None);
+        let mut volume = words(1024, 1024, 1, 9, 98);
+        volume[0] = 4;
+        assert_eq!(twin_levels(&volume, &written), None);
+        // A format with no known element is nobody's twin.
+        assert_eq!(twin_levels(&words(8, 8, 1, 1, 200), &words(8, 8, 1, 1, 200)), None);
+    }
+
+    /// Patch 34 (after 523485ba): a copy into title subresource `sub` lands
+    /// in the host copy's level `level - base` of the same slice, or
+    /// nowhere: a 1024x1024 BC7 texture of 11 levels whose copy begins at
+    /// level 3 (128x128, 8 levels) took a copy into title level 0 at its
+    /// own level 0, which D3D12 refuses (the list did not close).
+    #[test]
+    fn a_copy_into_a_held_copy_takes_its_own_level() {
+        // Whole copies: the title's index.
+        assert_eq!(host_subresource(0, 11, 0, 11), Some(0));
+        assert_eq!(host_subresource(5, 11, 0, 11), Some(5));
+        // Begins at level 3: level 0..2 are not held, level 3 is its 0.
+        assert_eq!(host_subresource(0, 11, 3, 8), None);
+        assert_eq!(host_subresource(2, 11, 3, 8), None);
+        assert_eq!(host_subresource(3, 11, 3, 8), Some(0));
+        assert_eq!(host_subresource(10, 11, 3, 8), Some(7));
+        // Slices: the same slice of the copy (title 11 levels a slice, the
+        // copy 8): slice 2, level 4 is title 26, the copy's 2 * 8 + 1.
+        assert_eq!(host_subresource(26, 11, 3, 8), Some(17));
+        // A copy with fewer levels than the title's past its base.
+        assert_eq!(host_subresource(10, 11, 3, 5), None);
+        // A texture of one level, as the words say nothing (0) of levels.
+        assert_eq!(host_subresource(0, 0, 0, 0), Some(0));
     }
 
     /// The filler words of a placed texture's description change neither
